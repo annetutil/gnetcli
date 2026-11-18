@@ -35,7 +35,7 @@ Usage of cli:
   -dev-conf string
     	Path to yaml with device types
   -devtype string
-    	Device type from dev-conf file or from predifined: juniper, huawei, h3c, arista, cisco, nxos, bcomos, pc, ros, netconf, aruos, eltex, asa, fortios, sitonica
+    	Device type from dev-conf file or from predifined: juniper, huawei, h3c, arista, cisco, nxos, bcomos, pc, ros, netconf, aruos, eltex, asa, fortios, sitonica, nokia_sros (alias nokia)
   -hostname string
     	Hostname
   -json

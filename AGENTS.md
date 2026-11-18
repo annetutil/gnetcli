@@ -9,7 +9,7 @@ Gnetcli is a Go project for automating interactive network-device CLIs. It conta
   - `cmd/cli` - command-line client.
   - `cmd/gnetcli_server` - gRPC/HTTP gateway server.
   - `cmd/gswitch` and `cmd/gvendor` - auxiliary tools.
-- Device implementations under `pkg/device/*` for vendors such as Huawei, Cisco, Juniper, NX-OS, RouterOS, FortiOS, Arista, H3C, Eltex, ASA, Netconf, and generic CLI.
+- Device implementations under `pkg/device/*` for vendors such as Huawei, Cisco, Juniper, NX-OS, RouterOS, FortiOS, Arista, H3C, Eltex, ASA, Nokia SR-OS (MD-CLI), Netconf, and generic CLI.
 - Transport/connectors under `pkg/streamer/*` for SSH, telnet, console, RFC2217, and common streamer abstractions.
 - gRPC server implementation and generated protobuf files under `pkg/server` and `pkg/server/proto`.
 - Python gRPC SDK under `grpc_sdk/python`.
