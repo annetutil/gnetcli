@@ -1,0 +1,4 @@
+interface:
+  display_name: "Gnetcli Command Execution"
+  short_description: "Execute and verify network commands through Gnetcli"
+  default_prompt: "Use $gnetcli-exec to execute the requested command on the specified network device and verify its result."
