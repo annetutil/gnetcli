@@ -65,6 +65,7 @@ type sshSession struct {
 	stdoutBuffer      chan []byte
 	stdoutBufferExtra []byte
 	chanReaderCancel  context.CancelFunc
+	chanReaderDone    <-chan struct{}
 }
 
 type signerCacheEntry struct {
@@ -111,11 +112,13 @@ func parsePrivateKeyCached(pk []byte) (ssh.Signer, error) {
 func newSSHSession(in *sshSessionTemplate, logger *zap.Logger) *sshSession {
 	stdoutBuffer := make(chan []byte, 100)
 	newCtx, cancel := context.WithCancel(context.Background())
+	readerDone := make(chan struct{})
 	go func() { // will be closed after closing stdout
+		defer close(readerDone)
+		defer close(stdoutBuffer)
 		err := chanReader(newCtx, in.stdout, stdoutBuffer, time.Second, logger)
 		if err != nil {
 			logger.Debug("sessionStdoutReader error", zap.Error(err))
-			close(stdoutBuffer)
 		}
 	}()
 	return &sshSession{
@@ -126,6 +129,7 @@ func newSSHSession(in *sshSessionTemplate, logger *zap.Logger) *sshSession {
 		stdoutBuffer:      stdoutBuffer,
 		stdoutBufferExtra: nil,
 		chanReaderCancel:  cancel,
+		chanReaderDone:    readerDone,
 	}
 }
 
@@ -259,22 +263,30 @@ func chanReader(ctx context.Context, reader io.Reader, stdoutBuffer chan []byte,
 	wg.Go(func() error {
 		return chanAgg(wCtx, tmpBuffer, stdoutBuffer, readTimeout/10)
 	})
+	defer func() {
+		close(tmpBuffer)
+		_ = wg.Wait()
+	}()
 	for {
+		if err := wCtx.Err(); err != nil {
+			return err
+		}
 		readBuffer := make([]byte, defaultReadSize)
 		readLen, err := reader.Read(readBuffer)
 		if err != nil {
-			// flush
-			close(tmpBuffer)
-			_ = wg.Wait()
 			return err
 		}
 		logger.Debug("read", zap.ByteString("data", readBuffer[:readLen]))
-		tmpBuffer <- readBuffer[:readLen]
+		select {
+		case tmpBuffer <- readBuffer[:readLen]:
+		case <-wCtx.Done():
+			return wCtx.Err()
+		}
 	}
 }
 
 // chanAgg accumulate data from in channel and write larger chunks to channels
-func chanAgg(ctx context.Context, in, out chan []byte, readTimeout time.Duration) (err error) {
+func chanAgg(ctx context.Context, in, out chan []byte, readTimeout time.Duration) error {
 	lastWrite := time.Now()
 	buffer := []byte{}
 	buffCounter := 0
@@ -294,12 +306,15 @@ L:
 		timer.Reset(wait)
 		select {
 		case <-ctx.Done():
-			err = ctx.Err()
-			break L
+			return ctx.Err()
 		case <-timer.C:
 			lastWrite = time.Now()
 			if len(buffer) > 0 {
-				out <- buffer
+				select {
+				case out <- buffer:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
 				buffer = []byte{}
 			}
 			buffCounter = 0
@@ -313,9 +328,13 @@ L:
 	}
 
 	if len(buffer) > 0 {
-		out <- buffer
+		select {
+		case out <- buffer:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
-	return err
+	return nil
 }
 
 func (m *Streamer) Read(ctx context.Context, size int) ([]byte, error) {
@@ -478,9 +497,12 @@ func (m *Streamer) Close() {
 		_ = m.conn.Close()
 	}
 	m.closeAgentConnections()
-	// cancel chanReader goroutine
+	// The closed connection unblocks Read; cancellation releases pending channel sends.
 	if m.session != nil && m.session.chanReaderCancel != nil {
 		m.session.chanReaderCancel()
+	}
+	if m.session != nil && m.session.chanReaderDone != nil {
+		<-m.session.chanReaderDone
 	}
 }
 
@@ -508,7 +530,7 @@ func (m *Streamer) Cmd(ctx context.Context, cmd string) (gcmd.CmdRes, error) {
 	cancel()
 	onSessionCloseErr := m.onSessionCloseCallbacks(sessionTemplate.session)
 	if onSessionCloseErr != nil {
-		m.logger.Error("onSessionCloseCallbacks error %w", zap.Error(waitErr))
+		m.logger.Error("onSessionCloseCallbacks error", zap.Error(onSessionCloseErr))
 	}
 
 	status := 0
