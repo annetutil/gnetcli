@@ -67,6 +67,7 @@ type GenericCLI struct {
 	autoCommands     []cmd.Cmd
 	initWait         time.Duration
 	echoExprFormat   func(cmd.Cmd) expr.Expr
+	encodeCommand    func([]byte) []byte
 	credsInterceptor func(credentials.Credentials) credentials.Credentials
 	writeNewline     []byte
 	forceManualAuth  bool
@@ -152,6 +153,14 @@ func WithSFTPEnabled() GenericCLIOption {
 func WithEchoExprFn(fn func(cmd.Cmd) expr.Expr) GenericCLIOption {
 	return func(h *GenericCLI) {
 		h.echoExprFormat = fn
+	}
+}
+
+// WithCommandEncoder transforms the bytes sent to the terminal. Echo matching
+// still uses the original command.
+func WithCommandEncoder(encode func([]byte) []byte) GenericCLIOption {
+	return func(h *GenericCLI) {
+		h.encodeCommand = encode
 	}
 }
 
@@ -589,7 +598,11 @@ func GenericExecute(ctx context.Context, command cmd.Cmd, connector streamer.Con
 		defer connector.SetReadTimeout(prevTimeout)
 	}
 
-	err := connector.Write(command.Value())
+	payload := command.Value()
+	if cli.encodeCommand != nil {
+		payload = cli.encodeCommand(payload)
+	}
+	err := connector.Write(payload)
 	if err != nil {
 		return nil, fmt.Errorf("write error %w", err)
 	}

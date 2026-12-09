@@ -74,6 +74,19 @@ func TestValidCommands(t *testing.T) {
 				}...,
 			),
 		},
+		{
+			name:    "Question mark in a command parameter",
+			command: "show version | include Cisc[o]?",
+			result:  "Cisco Nexus Operating System (NX-OS) Software\n",
+			dialog: append(
+				defaultDialog,
+				m.Expect("show version | include Cisc[o]\x16?\n"),
+				m.SendEcho("show version | include Cisc[o]?\r\r\n"),
+				m.Send("Cisco Nexus Operating System (NX-OS) Software\r\n"),
+				m.Send(prompt),
+				m.Close(),
+			),
+		},
 	}
 
 	for i := range testCases {
