@@ -14,15 +14,16 @@ import (
 	"time"
 	"unicode"
 
-	tlshack "github.com/annetutil/gnetcli/internal/tls_hack"
 	"github.com/annetutil/gnetcli/pkg/cmd"
 	"github.com/annetutil/gnetcli/pkg/credentials"
 	"github.com/annetutil/gnetcli/pkg/expr"
 	"github.com/annetutil/gnetcli/pkg/streamer"
 	sshtunnel "github.com/annetutil/gnetcli/pkg/streamer/ssh"
 	"github.com/annetutil/gnetcli/pkg/trace"
-	"go.uber.org/zap"
 	"golang.org/x/sync/errgroup"
+
+	tlshack "github.com/annetutil/gnetcli/internal/tls_hack"
+	"go.uber.org/zap"
 )
 
 const (
