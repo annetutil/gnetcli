@@ -14,16 +14,15 @@ import (
 	"time"
 	"unicode"
 
+	tlshack "github.com/annetutil/gnetcli/internal/tls_hack"
 	"github.com/annetutil/gnetcli/pkg/cmd"
 	"github.com/annetutil/gnetcli/pkg/credentials"
 	"github.com/annetutil/gnetcli/pkg/expr"
 	"github.com/annetutil/gnetcli/pkg/streamer"
 	sshtunnel "github.com/annetutil/gnetcli/pkg/streamer/ssh"
 	"github.com/annetutil/gnetcli/pkg/trace"
-	"golang.org/x/sync/errgroup"
-
-	tlshack "github.com/annetutil/gnetcli/internal/tls_hack"
 	"go.uber.org/zap"
+	"golang.org/x/sync/errgroup"
 )
 
 const (
@@ -352,7 +351,7 @@ func (m *Streamer) login(ctx context.Context) (err error) {
 	return nil
 }
 
-func (m *Streamer) connectConsolePort(ctx context.Context) (err error) {
+func (m *Streamer) connectConsolePort(ctx context.Context, spy bool) (err error) {
 	prev := m.SetReadTimeout(m.setupReadTimeout)
 	defer m.SetReadTimeout(prev)
 	res, err := m.ConsoleCmd(ctx, cmdCall+m.consolePort, true)
@@ -395,13 +394,23 @@ func (m *Streamer) connectConsolePort(ctx context.Context) (err error) {
 
 		m.port = newPort
 
-		err = m.Init(ctx)
+		err = m.init(ctx, spy)
 		if err != nil {
 			return err
 		}
 
 		return nil
 
+	case spy && (string(res) == ansSpy || string(res) == ansAttached || string(res) == ansReadOnly || string(res) == "[console is read-only]"+newLine):
+		// Clear conserver's want-write flag even when the port already has an
+		// owner, so this client cannot acquire it when that owner disconnects.
+		res, err = m.ConsoleCmd(ctx, cmdStart+"s", false)
+		if err != nil {
+			return err
+		}
+		if string(res) != "[spying]"+newLine && string(res) != ansOk {
+			return ThrowConsoleException([]byte("unexpected spy response " + string(res)))
+		}
 	case string(res) == ansSpy:
 		if !m.forceAttach {
 			// trying to attach to discover some debug information
@@ -452,7 +461,7 @@ func (m *Streamer) connectConsolePort(ctx context.Context) (err error) {
 
 	m.conMsgChecker = true
 
-	if m.speed != 0 {
+	if m.speed != 0 && !spy {
 		err = m.setSpeed(ctx, m.speed)
 		if err != nil {
 			return err
@@ -890,11 +899,20 @@ func (m *Streamer) DiscoveryAllPorts(ctx context.Context) (CommandsInfoResult, e
 }
 
 func (m *Streamer) Init(ctx context.Context) error {
+	return m.init(ctx, false)
+}
+
+// InitSpy connects as an observer without taking over an occupied console.
+func (m *Streamer) InitSpy(ctx context.Context) error {
+	return m.init(ctx, true)
+}
+
+func (m *Streamer) init(ctx context.Context, spy bool) error {
 	err := m.setupConnection(ctx)
 	if err != nil {
 		return err
 	}
-	err = m.connectConsolePort(ctx)
+	err = m.connectConsolePort(ctx, spy)
 	if err != nil {
 		return err
 	}

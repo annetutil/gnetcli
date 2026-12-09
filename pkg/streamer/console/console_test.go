@@ -78,6 +78,52 @@ func TestInitLoginResponse(t *testing.T) {
 	}
 }
 
+func TestInitSpy(t *testing.T) {
+	for _, initial := range []string{ansSpy, ansAttached, ansReadOnly, "[console is read-only]\r\n"} {
+		t.Run(initial, func(t *testing.T) {
+			client, server := net.Pipe()
+			t.Cleanup(func() { _ = client.Close(); _ = server.Close() })
+			require.NoError(t, server.SetDeadline(time.Now().Add(5*time.Second)))
+			response := ansOk
+			if initial == ansAttached {
+				response = "[spying]\r\n"
+			}
+			dialog := []mock.Action{
+				mock.Send("ok\r\n"), mock.Expect("login anonymous\r\n"), mock.Send("ok\r\n"),
+				mock.Expect("call ttyS1\r\n"), mock.Send(initial),
+				mock.Expect("\x05cs"), mock.Send(response),
+				mock.Expect("\x05c="), mock.Send(ansUp),
+				mock.Expect("\x05c;"), mock.Send(ansConnected),
+				mock.Send("boot output"),
+			}
+			done := make(chan error, 1)
+			go func() {
+				for _, action := range dialog {
+					if err := action.Exec(server); err != nil {
+						done <- err
+						return
+					}
+				}
+				extra, err := io.ReadAll(server)
+				if err == nil && len(extra) != 0 {
+					err = fmt.Errorf("unexpected observer input: %q", extra)
+				}
+				done <- err
+			}()
+			connection := NewStreamer("unused", "ttyS1", nil, nil,
+				WithSSHTunnelConn(&consoleTestTunnel{conn: client}), WithForceAttache(), WithSpeed(9600))
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			require.NoError(t, connection.InitSpy(ctx))
+			result, err := connection.XRead(ctx, len("boot output"), time.Second, nil)
+			require.NoError(t, err)
+			require.Equal(t, "boot output", string(result.BytesRes))
+			connection.Close()
+			require.NoError(t, <-done)
+		})
+	}
+}
+
 func TestPrependBufferReturnsConsumedBytesToNextRead(t *testing.T) {
 	consoleStreamer := NewStreamer("unused", "ttyS1", nil, nil)
 	consoleStreamer.PrependBuffer([]byte("Password:"))
