@@ -273,14 +273,16 @@ func chanReader(ctx context.Context, reader io.Reader, stdoutBuffer chan []byte,
 		}
 		readBuffer := make([]byte, defaultReadSize)
 		readLen, err := reader.Read(readBuffer)
+		if readLen > 0 {
+			logger.Debug("read", zap.ByteString("data", readBuffer[:readLen]))
+			select {
+			case tmpBuffer <- readBuffer[:readLen]:
+			case <-wCtx.Done():
+				return wCtx.Err()
+			}
+		}
 		if err != nil {
 			return err
-		}
-		logger.Debug("read", zap.ByteString("data", readBuffer[:readLen]))
-		select {
-		case tmpBuffer <- readBuffer[:readLen]:
-		case <-wCtx.Done():
-			return wCtx.Err()
 		}
 	}
 }
