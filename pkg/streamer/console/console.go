@@ -85,6 +85,7 @@ type Streamer struct {
 	readerWg               *errgroup.Group
 	readerCancel           context.CancelFunc
 	bufferExtra            []byte
+	readFilter             *streamer.ReadFilter
 	conMsgChecker          bool
 	ssl                    bool
 	tunnel                 sshtunnel.Tunnel
@@ -97,6 +98,19 @@ type Streamer struct {
 
 func (m *Streamer) InitAgentForward() error {
 	return errors.New("agent forwarding is not supported")
+}
+
+// SetReadFilter applies a filter to all console reads without changing the trace.
+// Call it between reads. Pass nil to disable filtering.
+func (m *Streamer) SetReadFilter(filter *streamer.ReadFilter) {
+	if m.readFilter == filter {
+		return
+	}
+	m.bufferExtra = append(m.bufferExtra, m.readFilter.Flush()...)
+	m.readFilter = filter
+	if filter != nil {
+		m.bufferExtra = filter.Append(nil, m.bufferExtra)
+	}
 }
 
 func (m *Streamer) SetTrace(cb trace.CB) {
@@ -114,6 +128,9 @@ func (m *Streamer) SetReadTimeout(readTimeout time.Duration) time.Duration {
 }
 
 func (m *Streamer) GetBuffer() []byte {
+	if pending := m.readFilter.Pending(); len(pending) > 0 {
+		return append(bytes.Clone(m.bufferExtra), pending...)
+	}
 	return m.bufferExtra
 }
 
@@ -128,6 +145,7 @@ func (m *Streamer) PrependBuffer(data []byte) error {
 }
 
 func (m *Streamer) FlushBuffer() {
+	m.readFilter.Flush()
 	m.bufferExtra = []byte{}
 }
 
@@ -153,6 +171,7 @@ func NewStreamer(host, consolePort string, credentials credentials.Credentials, 
 		readerWg:               &errgroup.Group{},
 		readerCancel:           nil,
 		bufferExtra:            nil,
+		readFilter:             nil,
 		conMsgChecker:          false,
 		ssl:                    false,
 		tunnel:                 nil,
@@ -930,6 +949,7 @@ func (m *Streamer) UpdatePortCredentials(creds credentials.Credentials) {
 }
 
 func (m *Streamer) Close() {
+	m.readFilter.Flush()
 	if m.conn != nil {
 		_ = m.conn.Close()
 	}
@@ -961,18 +981,24 @@ func (m *Streamer) closeForChangePort() error {
 	}
 	m.conn = nil
 	m.readerCancel = nil
+	m.readFilter.Flush()
 	m.bufferExtra = nil
 	return nil
+}
+
+func (m *Streamer) readX(ctx context.Context, size int, opts ...streamer.GenericReadOption) (*streamer.ReadXRes, error) {
+	res, extra, read, err := streamer.GenericReadX(ctx, m.bufferExtra, m.buffer, size, m.readTimeout, streamer.WithReadFilter(m.readFilter), opts...)
+	m.bufferExtra = extra
+	if m.trace != nil {
+		m.trace(trace.Read, read)
+	}
+	return res, err
 }
 
 func (m *Streamer) ReadTo(ctx context.Context, exp expr.Expr) (streamer.ReadRes, error) {
 	m.logger.Debug("read to", zap.String("expr", exp.Repr()))
 	exprs := expr.NewSimpleExprList(exp, expr.NewSimpleExpr().FromPattern(regExErrors))
-	res, extra, read, err := streamer.GenericReadX(ctx, m.bufferExtra, m.buffer, readBufferSize, m.readTimeout, streamer.WithRegExpr(exprs))
-	if m.trace != nil {
-		m.trace(trace.Read, read)
-	}
-	m.bufferExtra = extra
+	res, err := m.readX(ctx, readBufferSize, streamer.WithRegExpr(exprs))
 	if err != nil {
 		return nil, err
 	}
@@ -1011,15 +1037,14 @@ func (m *Streamer) CheckConsoleError(readRes streamer.ReadRes) error {
 
 func (m *Streamer) Read(ctx context.Context, size int) ([]byte, error) {
 	m.logger.Debug("read", zap.Int("size", size))
-	res, extra, read, err := streamer.GenericReadX(ctx, m.bufferExtra, m.buffer, readBufferSize, m.readTimeout, streamer.WithMaxReadSize(size))
-	if err == nil && res.RetType != streamer.Size {
+	res, err := m.readX(ctx, readBufferSize, streamer.WithMaxReadSize(size))
+	if err != nil {
+		return nil, err
+	}
+	if res.RetType != streamer.Size {
 		return nil, fmt.Errorf("unexpected res type %d", res.RetType)
 	}
-	if m.trace != nil {
-		m.trace(trace.Read, read)
-	}
-	m.bufferExtra = extra
-	return res.BytesRes, err
+	return res.BytesRes, nil
 }
 
 // ReadSome waits for data and returns everything currently buffered up to maxSize.
@@ -1028,19 +1053,7 @@ func (m *Streamer) ReadSome(ctx context.Context, maxSize int) ([]byte, error) {
 		return nil, fmt.Errorf("maxSize must be positive, got %d", maxSize)
 	}
 	m.logger.Debug("read some", zap.Int("max_size", maxSize))
-	res, extra, read, err := streamer.GenericReadX(
-		ctx,
-		m.bufferExtra,
-		m.buffer,
-		readBufferSize,
-		m.readTimeout,
-		streamer.WithMinReadSize(1),
-		streamer.WithMaxReadSize(maxSize),
-	)
-	m.bufferExtra = extra
-	if m.trace != nil {
-		m.trace(trace.Read, read)
-	}
+	res, err := m.readX(ctx, readBufferSize, streamer.WithMinReadSize(1), streamer.WithMaxReadSize(maxSize))
 	if err != nil {
 		return nil, err
 	}
@@ -1055,12 +1068,7 @@ func (m *Streamer) ReadSome(ctx context.Context, maxSize int) ([]byte, error) {
 
 func (m *Streamer) XRead(ctx context.Context, size int, duration time.Duration, expr expr.Expr) (*streamer.ReadXRes, error) {
 	m.logger.Debug("read to", zap.Int("size", size), zap.Any("expr", expr), zap.Duration("duration", duration))
-	res, extra, read, err := streamer.GenericReadX(ctx, m.bufferExtra, m.buffer, size, m.readTimeout, streamer.WithRegExpr(expr), streamer.WithMaxReadSize(size), streamer.WithMaxDuration(duration))
-	m.bufferExtra = extra
-	if m.trace != nil {
-		m.trace(trace.Read, read)
-	}
-	return res, err
+	return m.readX(ctx, size, streamer.WithRegExpr(expr), streamer.WithMaxReadSize(size), streamer.WithMaxDuration(duration))
 }
 
 func (m *Streamer) Cmd(ctx context.Context, str string) (cmd.CmdRes, error) {
