@@ -67,7 +67,7 @@ type GenericCLI struct {
 	autoCommands     []cmd.Cmd
 	initWait         time.Duration
 	echoExprFormat   func(cmd.Cmd) expr.Expr
-	encodeCommand    func([]byte) []byte
+	wrapCommand      func(cmd.Cmd) cmd.Cmd
 	credsInterceptor func(credentials.Credentials) credentials.Credentials
 	writeNewline     []byte
 	forceManualAuth  bool
@@ -156,11 +156,11 @@ func WithEchoExprFn(fn func(cmd.Cmd) expr.Expr) GenericCLIOption {
 	}
 }
 
-// WithCommandEncoder transforms the bytes sent to the terminal. Echo matching
-// still uses the original command.
-func WithCommandEncoder(encode func([]byte) []byte) GenericCLIOption {
+// WithCommandWrapper decorates a command before execution reads its settings.
+// Echo matching uses the original command.
+func WithCommandWrapper(wrap func(cmd.Cmd) cmd.Cmd) GenericCLIOption {
 	return func(h *GenericCLI) {
-		h.encodeCommand = encode
+		h.wrapCommand = wrap
 	}
 }
 
@@ -585,6 +585,11 @@ func genericLogin(ctx context.Context, connector streamer.Connector, cli Generic
 }
 
 func GenericExecute(ctx context.Context, command cmd.Cmd, connector streamer.Connector, cli GenericCLI, logger *zap.Logger) (cmd.CmdRes, error) {
+	originalCommand := command
+	if cli.wrapCommand != nil {
+		command = cli.wrapCommand(command)
+	}
+
 	if cmdTimeout := command.GetCmdTimeout(); cmdTimeout > 0 {
 		newCtx, cancel := context.WithTimeout(ctx, cmdTimeout)
 		ctx = newCtx
@@ -598,11 +603,7 @@ func GenericExecute(ctx context.Context, command cmd.Cmd, connector streamer.Con
 		defer connector.SetReadTimeout(prevTimeout)
 	}
 
-	payload := command.Value()
-	if cli.encodeCommand != nil {
-		payload = cli.encodeCommand(payload)
-	}
-	err := connector.Write(payload)
+	err := connector.Write(command.Value())
 	if err != nil {
 		return nil, fmt.Errorf("write error %w", err)
 	}
@@ -617,9 +618,9 @@ func GenericExecute(ctx context.Context, command cmd.Cmd, connector streamer.Con
 	// read echo
 	var expCmdEcho expr.Expr
 	if cli.echoExprFormat != nil {
-		expCmdEcho = cli.echoExprFormat(command)
+		expCmdEcho = cli.echoExprFormat(originalCommand)
 	} else {
-		expCmdEcho = expr.NewSimpleExpr().FromPattern(fmt.Sprintf("%s%s", regexp.QuoteMeta(string(command.Value())), AnyNLPattern))
+		expCmdEcho = expr.NewSimpleExpr().FromPattern(fmt.Sprintf("%s%s", regexp.QuoteMeta(string(originalCommand.Value())), AnyNLPattern))
 	}
 
 	var buffer bytes.Buffer

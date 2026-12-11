@@ -159,6 +159,34 @@ func TestGenericExecuteKeepsCommandTimeout(t *testing.T) {
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 }
 
+type commandWithTimeout struct {
+	cmd.Cmd
+}
+
+func (commandWithTimeout) GetCmdTimeout() time.Duration {
+	return time.Second
+}
+
+func TestGenericExecuteUsesWrappedCommandTimeout(t *testing.T) {
+	stop := errors.New("end of test")
+	c := &contextConnector{reads: 1, read: func(ctx context.Context, _ expr.Expr) (streamer.ReadRes, error) {
+		_, ok := ctx.Deadline()
+		require.True(t, ok)
+		return nil, stop
+	}}
+	command := cmd.NewCmd("show")
+	cli := genericcli.MakeGenericCLI(
+		expr.NewSimpleExpr().FromPattern(`lab#$`),
+		expr.NewSimpleExpr().FromPattern(`^ERROR`),
+		genericcli.WithCommandWrapper(func(original cmd.Cmd) cmd.Cmd {
+			require.Equal(t, command.Value(), original.Value())
+			return commandWithTimeout{Cmd: original}
+		}),
+	)
+	_, err := genericcli.GenericExecute(context.Background(), command, c, cli, zap.NewNop())
+	require.ErrorIs(t, err, stop)
+}
+
 func TestExecuteCtxCancelsInitialWait(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
