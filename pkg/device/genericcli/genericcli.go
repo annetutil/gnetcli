@@ -519,9 +519,9 @@ func genericLogin(ctx context.Context, connector streamer.Connector, cli Generic
 
 	passwords := connector.GetCredentials().GetPasswords(ctx)
 	passwordIdx := 0
+	exprsLogin := expr.NewSimpleExprListNamedOrdered(checkExprs)
 
 	for {
-		exprsLogin := expr.NewSimpleExprListNamedOrdered(checkExprs)
 		readResLogin, err := connector.ReadTo(ctx, exprsLogin)
 		if err != nil {
 			return err
