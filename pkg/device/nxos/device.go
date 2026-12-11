@@ -4,6 +4,7 @@ Package nxos implements Cisco Nexus CLI using genericcli.
 package nxos
 
 import (
+	"bytes"
 	"fmt"
 	"regexp"
 
@@ -26,6 +27,15 @@ var autoCommands = []cmd.Cmd{
 	cmd.NewCmd("terminal length 0", cmd.WithErrorIgnore()),
 }
 
+type terminalCommand struct {
+	cmd.Cmd
+}
+
+func (c terminalCommand) Value() []byte {
+	// Ctrl-V quotes the next keystroke so '?' reaches the command parser.
+	return bytes.ReplaceAll(c.Cmd.Value(), []byte("?"), []byte("\x16?"))
+}
+
 func NewDevice(connector streamer.Connector, opts ...genericcli.GenericDeviceOption) genericcli.GenericDevice {
 	cli := genericcli.MakeGenericCLI(
 		expr.NewSimpleExprLast200().FromPattern(promptExpression),
@@ -34,6 +44,9 @@ func NewDevice(connector streamer.Connector, opts ...genericcli.GenericDeviceOpt
 			expr.NewSimpleExprLast200().FromPattern(pagerExpression)),
 		genericcli.WithEchoExprFn(func(c cmd.Cmd) expr.Expr {
 			return expr.NewSimpleExpr().FromPattern(fmt.Sprintf(`%s\r{1,2}\n`, regexp.QuoteMeta(string(c.Value()))))
+		}),
+		genericcli.WithCommandWrapper(func(command cmd.Cmd) cmd.Cmd {
+			return terminalCommand{Cmd: command}
 		}),
 		genericcli.WithAutoCommands(autoCommands),
 		genericcli.WithTerminalParams(400, 0),
