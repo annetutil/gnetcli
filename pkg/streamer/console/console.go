@@ -927,6 +927,46 @@ func (m *Streamer) InitSpy(ctx context.Context) error {
 	return m.init(ctx, true)
 }
 
+// SetSpy switches an existing connection without sending input to the device.
+// A refused attach clears want-write again and leaves the connection in spy.
+func (m *Streamer) SetSpy(ctx context.Context, spy bool) error {
+	previous := m.conMsgChecker
+	m.conMsgChecker = false
+	defer func() { m.conMsgChecker = previous }()
+	previousTimeout := m.SetReadTimeout(m.setupReadTimeout)
+	defer m.SetReadTimeout(previousTimeout)
+	command := cmdStart + "s"
+	if !spy {
+		command = cmdStart + cmdAttache
+	}
+	if err := m.Write([]byte(command)); err != nil {
+		return err
+	}
+	// Device output may arrive before the control response. Consume only
+	// conserver's acknowledgement and put the preceding bytes back for Read.
+	response, err := m.ReadTo(ctx, expr.NewSimpleExpr().FromPattern(`\[(?:attached(?: \(nologging\))?|spying|ok(?: \(nologging\))?|no[^\r\n]*|(?:console is )?read-only[^\r\n]*)\]\r\n`))
+	if err != nil {
+		return err
+	}
+	if err := m.PrependBuffer(response.GetBefore()); err != nil {
+		return err
+	}
+	answer := string(response.GetMatched())
+	if spy && (answer == "[spying]"+newLine || answer == ansOk) {
+		return nil
+	}
+	if !spy && (answer == ansAttached || answer == "[attached (nologging)]"+newLine || answer == ansOk || answer == "[ok (nologging)]"+newLine) {
+		return nil
+	}
+	if !spy && (strings.HasPrefix(answer, "[no") || strings.HasPrefix(answer, "[read-only") || strings.HasPrefix(answer, "[console is read-only")) {
+		if err := m.SetSpy(ctx, true); err != nil {
+			return fmt.Errorf("restore spy after refused attach: %w", err)
+		}
+		return ThrowConsolePortIsLockedException([]byte(answer))
+	}
+	return ThrowConsoleException([]byte(answer))
+}
+
 func (m *Streamer) init(ctx context.Context, spy bool) error {
 	err := m.setupConnection(ctx)
 	if err != nil {

@@ -125,6 +125,71 @@ func TestInitSpy(t *testing.T) {
 	}
 }
 
+func TestSetSpy(t *testing.T) {
+	for _, refusal := range []string{"", "[no, alice is attached]\r\n", "[console is read-only]\r\n", "[read-only]\r\n"} {
+		t.Run(refusal, func(t *testing.T) {
+			client, server := net.Pipe()
+			t.Cleanup(func() { _ = client.Close(); _ = server.Close() })
+			require.NoError(t, server.SetDeadline(time.Now().Add(5*time.Second)))
+			dialog := []mock.Action{
+				mock.Send(ok), mock.Expect("login anonymous\r\n"), mock.Send(ok),
+				mock.Expect("call ttyS1\r\n"), mock.Send(ansSpy),
+				mock.Expect("\x05cs"), mock.Send(ansOk),
+				mock.Expect("\x05c="), mock.Send(ansUp),
+				mock.Expect("\x05c;"), mock.Send(ansConnected),
+			}
+			if refusal != "" {
+				dialog = append(dialog, mock.Expect("\x05ca"), mock.Send("boot\r\n"+refusal),
+					mock.Expect("\x05cs"), mock.Send(ansOk))
+			}
+			dialog = append(dialog,
+				mock.Expect("\x05ca"), mock.Send("prompt>"+ansAttached+"after"),
+				mock.Expect("\x05ca"), mock.Send("[ok (nologging)]\r\n"),
+				mock.Expect("show clock\r"), mock.Send("clock\r\n"),
+				mock.Expect("\x05cs"), mock.Send("[spying]\r\n"),
+			)
+			done := make(chan error, 1)
+			go func() {
+				for _, action := range dialog {
+					if err := action.Exec(server); err != nil {
+						done <- err
+						return
+					}
+				}
+				extra, err := io.ReadAll(server)
+				if err == nil && len(extra) != 0 {
+					err = fmt.Errorf("unexpected console input: %q", extra)
+				}
+				done <- err
+			}()
+			connection := NewStreamer("unused", "ttyS1", nil, nil,
+				WithSSHTunnelConn(&consoleTestTunnel{conn: client}), WithForceAttache())
+			t.Cleanup(connection.Close)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			require.NoError(t, connection.InitSpy(ctx))
+			if refusal != "" {
+				require.ErrorIs(t, connection.SetSpy(ctx, false), &ConsolePortIsLockedException{})
+				data, err := connection.XRead(ctx, len("boot\r\n"), time.Second, nil)
+				require.NoError(t, err)
+				require.Equal(t, "boot\r\n", string(data.BytesRes))
+			}
+			require.NoError(t, connection.SetSpy(ctx, false))
+			data, err := connection.XRead(ctx, len("prompt>after"), time.Second, nil)
+			require.NoError(t, err)
+			require.Equal(t, "prompt>after", string(data.BytesRes))
+			require.NoError(t, connection.SetSpy(ctx, false))
+			require.NoError(t, connection.Write([]byte("show clock\r")))
+			data, err = connection.XRead(ctx, len("clock\r\n"), time.Second, nil)
+			require.NoError(t, err)
+			require.Equal(t, "clock\r\n", string(data.BytesRes))
+			require.NoError(t, connection.SetSpy(ctx, true))
+			connection.Close()
+			require.NoError(t, <-done)
+		})
+	}
+}
+
 func TestPrependBufferReturnsConsumedBytesToNextRead(t *testing.T) {
 	consoleStreamer := NewStreamer("unused", "ttyS1", nil, nil)
 	consoleStreamer.PrependBuffer([]byte("Password:"))
