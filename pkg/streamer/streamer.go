@@ -254,6 +254,7 @@ type GenericReadConfig struct {
 	minReadSize int
 	maxReadSize int
 	regExpr     expr.Expr
+	readFilter  *ReadFilter
 }
 
 // WithMinReadSize stops reading as soon as at least minReadSize bytes are buffered.
@@ -265,6 +266,13 @@ func WithMinReadSize(minReadSize int) GenericReadOption {
 }
 
 type GenericReadOption func(*GenericReadConfig)
+
+// WithReadFilter filters the matcher/output view without altering the raw trace.
+func WithReadFilter(filter *ReadFilter) GenericReadOption {
+	return func(cfg *GenericReadConfig) {
+		cfg.readFilter = filter
+	}
+}
 
 // WithRegExpr stops read on regExpr match
 func WithRegExpr(regExpr expr.Expr) GenericReadOption {
@@ -289,7 +297,7 @@ func WithMaxReadSize(maxReadSize int) GenericReadOption {
 
 // GenericReadX reads from readCh till expr matched, exceeded time or read more than size.
 // Returns error if nothing was read during readTimeout or ctx was Done
-// Returns read res, left bytes, read bytes, error
+// Returns the result, clean leftovers, newly received raw bytes, and an error.
 func GenericReadX(ctx context.Context, inBuffer []byte, readCh chan []byte, readSize int, readTimeout time.Duration,
 	requiredOpt GenericReadOption, opts ...GenericReadOption) (*ReadXRes, []byte, []byte, error) {
 	cfg := GenericReadConfig{}
@@ -306,35 +314,48 @@ func GenericReadX(ctx context.Context, inBuffer []byte, readCh chan []byte, read
 		return nil, nil, nil, errors.New("minReadSize must not exceed maxReadSize")
 	}
 	buffer := inBuffer
+	var raw []byte
+	appendChunk := func(chunk []byte) {
+		if cfg.readFilter != nil {
+			raw = append(raw, chunk...)
+		}
+		buffer = cfg.readFilter.Append(buffer, chunk)
+	}
+	read := func() []byte {
+		if cfg.readFilter == nil {
+			return buffer[len(inBuffer):]
+		}
+		return raw
+	}
 	maxDurationTimeout := NewTimerWithDefault(cfg.maxDuration)
+	defer maxDurationTimeout.Stop()
+	readIterTimeout := NewTimerWithDefault(readTimeout)
+	defer func() { readIterTimeout.Stop() }()
 	for {
 		select {
 		case <-ctx.Done():
-			StopTimer(maxDurationTimeout)
-			buffer = append(buffer, flushCh(readCh)...)
-			return nil, buffer, buffer[len(inBuffer):], ThrowReadTimeoutException(GetLastBytes(buffer, readSize), ctx.Err())
+			appendChunk(flushCh(readCh))
+			buffer = append(buffer, cfg.readFilter.Flush()...)
+			return nil, buffer, read(), ThrowReadTimeoutException(GetLastBytes(buffer, readSize), ctx.Err())
 		default:
 		}
-		readIterTimeout := NewTimerWithDefault(readTimeout)
+		hold := cfg.readFilter.ready()
+		pending := hold != nil
 		// check size
-		if cfg.maxReadSize > 0 && len(buffer) >= cfg.maxReadSize {
+		if !pending && cfg.maxReadSize > 0 && len(buffer) >= cfg.maxReadSize {
 			data, extra := splitBytes(buffer, cfg.maxReadSize)
-			StopTimer(readIterTimeout)
-			StopTimer(maxDurationTimeout)
-			return NewReadXRes(Size, data, nil, []byte{}), extra, buffer[len(inBuffer):], nil
+			return NewReadXRes(Size, data, nil, []byte{}), extra, read(), nil
 		}
-		if cfg.minReadSize > 0 && len(buffer) >= cfg.minReadSize {
+		if !pending && cfg.minReadSize > 0 && len(buffer) >= cfg.minReadSize {
 			returnSize := len(buffer)
 			if cfg.maxReadSize > 0 {
 				returnSize = min(returnSize, cfg.maxReadSize)
 			}
 			data, extra := splitBytes(buffer, returnSize)
-			StopTimer(readIterTimeout)
-			StopTimer(maxDurationTimeout)
-			return NewReadXRes(Size, data, nil, []byte{}), extra, buffer[len(inBuffer):], nil
+			return NewReadXRes(Size, data, nil, []byte{}), extra, read(), nil
 		}
 
-		if cfg.regExpr != nil {
+		if !pending && cfg.regExpr != nil {
 			// check expr
 			mRes, ok := cfg.regExpr.Match(buffer)
 			if ok {
@@ -344,21 +365,19 @@ func GenericReadX(ctx context.Context, inBuffer []byte, readCh chan []byte, read
 				}
 				res := NewReadResImplWithUnder(buffer[:mRes.Start], buffer[mRes.End:], mRes.GroupDict, buffer[mRes.Start:mRes.End], mRes.PatternNo, underlyingRes)
 				after := buffer[mRes.End:]
-				StopTimer(readIterTimeout)
-				StopTimer(maxDurationTimeout)
-				return NewReadXRes(Expr, buffer, res, after), after, buffer[len(inBuffer):], nil
+				return NewReadXRes(Expr, buffer, res, after), after, read(), nil
 			}
 		}
 		select {
 		case <-ctx.Done():
-			StopTimer(readIterTimeout)
-			StopTimer(maxDurationTimeout)
-			buffer = append(buffer, flushCh(readCh)...)
-			return nil, buffer, buffer[len(inBuffer):], ThrowReadTimeoutException(GetLastBytes(buffer, readSize), ctx.Err())
+			appendChunk(flushCh(readCh))
+			buffer = append(buffer, cfg.readFilter.Flush()...)
+			return nil, buffer, read(), ThrowReadTimeoutException(GetLastBytes(buffer, readSize), ctx.Err())
+		case <-hold:
+			buffer = append(buffer, cfg.readFilter.Flush()...)
 		case readData, ok := <-readCh:
-			StopTimer(readIterTimeout)
 			if ok {
-				buffer = append(buffer, readData...)
+				appendChunk(readData)
 				// check whether if we have something else in channel
 				// maybe we spent long time between GenericReadX() calls
 			L:
@@ -366,7 +385,7 @@ func GenericReadX(ctx context.Context, inBuffer []byte, readCh chan []byte, read
 					select {
 					case readData, ok := <-readCh:
 						if ok {
-							buffer = append(buffer, readData...)
+							appendChunk(readData)
 						} else {
 							break L
 						}
@@ -376,16 +395,22 @@ func GenericReadX(ctx context.Context, inBuffer []byte, readCh chan []byte, read
 				}
 			}
 			if !ok {
-				return NewReadXRes(EOF, buffer, nil, []byte{}), []byte{}, buffer[len(inBuffer):], nil
+				buffer = append(buffer, cfg.readFilter.Flush()...)
+				return NewReadXRes(EOF, buffer, nil, []byte{}), []byte{}, read(), nil
 			}
+			readIterTimeout.Stop()
+			readIterTimeout = NewTimerWithDefault(readTimeout)
 		case <-maxDurationTimeout.C:
 			// check maxDuration
-			StopTimer(readIterTimeout)
-			return NewReadXRes(Timeout, buffer, nil, []byte{}), []byte{}, buffer[len(inBuffer):], nil
+			if pending {
+				// Do not give the caller a false end-of-buffer before a partial frame.
+				return NewReadXRes(Timeout, nil, nil, nil), buffer, read(), nil
+			}
+			return NewReadXRes(Timeout, buffer, nil, []byte{}), []byte{}, read(), nil
 		case <-readIterTimeout.C:
-			StopTimer(maxDurationTimeout)
-			buffer = append(buffer, flushCh(readCh)...)
-			return nil, buffer, buffer[len(inBuffer):], ThrowReadTimeoutException(GetLastBytes(buffer, readSize))
+			appendChunk(flushCh(readCh))
+			buffer = append(buffer, cfg.readFilter.Flush()...)
+			return nil, buffer, read(), ThrowReadTimeoutException(GetLastBytes(buffer, readSize))
 		}
 	}
 }

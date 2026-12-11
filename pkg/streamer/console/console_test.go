@@ -13,6 +13,7 @@ import (
 
 	"github.com/annetutil/gnetcli/pkg/streamer"
 	"github.com/annetutil/gnetcli/pkg/testutils/mock"
+	"github.com/annetutil/gnetcli/pkg/trace"
 	"github.com/stretchr/testify/require"
 )
 
@@ -156,6 +157,77 @@ func TestReadSomeReturnsAllCurrentlyBufferedData(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []byte("abcd"), data)
 	require.Equal(t, []byte("ef"), consoleStreamer.bufferExtra)
+}
+
+func TestReadFilterAlsoAppliesToByteReads(t *testing.T) {
+	const noise = "[noise]\r\n"
+	const input = "a" + noise + "b"
+	for _, tc := range []struct {
+		name string
+		read func(*Streamer, context.Context, int) ([]byte, error)
+	}{
+		{name: "Read", read: (*Streamer).Read},
+		{name: "ReadSome", read: (*Streamer).ReadSome},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := NewStreamer("unused", "ttyS1", nil, nil)
+			s.SetReadFilter(streamer.NewReadFilter(func(data []byte) (int, int) {
+				if at := bytes.Index(data, []byte(noise)); at >= 0 {
+					return at, at + len(noise)
+				}
+				return len(data), len(data)
+			}, time.Second))
+			s.buffer = make(chan []byte, 1)
+			s.buffer <- []byte(input)
+			close(s.buffer)
+			var raw []byte
+			s.SetTrace(func(operation trace.Operation, data []byte) {
+				if operation == trace.Read {
+					raw = append(raw, data...)
+				}
+			})
+
+			got, err := tc.read(s, context.Background(), 2)
+
+			require.NoError(t, err)
+			require.Equal(t, "ab", string(got))
+			require.Empty(t, s.GetBuffer())
+			require.Equal(t, input, string(raw))
+		})
+	}
+}
+
+func TestResetReadFilterFlushesPending(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		reset func(*Streamer)
+		want  string
+	}{
+		{name: "FlushBuffer discards pending bytes", reset: (*Streamer).FlushBuffer},
+		{name: "disabling the filter preserves pending bytes", reset: func(s *Streamer) { s.SetReadFilter(nil) }, want: "prefix[noi"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := NewStreamer("unused", "ttyS1", nil, nil)
+			require.NoError(t, s.PrependBuffer([]byte("prefix[noi")))
+			filter := streamer.NewReadFilter(func(data []byte) (int, int) {
+				if at := bytes.Index(data, []byte("[noi")); at >= 0 {
+					return at, at
+				}
+				return len(data), len(data)
+			}, time.Second)
+			s.SetReadFilter(filter)
+			require.Equal(t, []byte("[noi"), filter.Pending())
+
+			tc.reset(s)
+
+			require.Empty(t, filter.Pending())
+			require.Equal(t, tc.want, string(s.GetBuffer()))
+			require.NoError(t, s.PrependBuffer([]byte("next")))
+			got, err := s.Read(context.Background(), len("next"+tc.want))
+			require.NoError(t, err)
+			require.Equal(t, "next"+tc.want, string(got))
+		})
+	}
 }
 
 func TestReadSomeRejectsNonPositiveMaximum(t *testing.T) {
