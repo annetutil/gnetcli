@@ -589,9 +589,45 @@ func copySessionOutput(ctx context.Context, stdout io.Reader, stderr io.Reader) 
 	return stdoutBuffer.Bytes(), stderrBuffer.Bytes(), nil
 }
 
+// PasswordObserver can be implemented by the credentials passed to NewStreamer.
+// After a successful SSH handshake, Init reports the method ("password" or
+// "keyboard-interactive") and zero-based index of the last password supplied
+// by the built-in callbacks. The index refers to the list returned by
+// GetPasswords for this connection, after any credentials interceptor.
+//
+// A multi-step exchange can consume several passwords without rejecting any.
+// A method switch before the list is exhausted or a subsequent public key
+// attempt suppresses the report. The SSH client does not expose every
+// partial success to these callbacks.
+type PasswordObserver interface {
+	SSHPasswordUsed(method string, index int)
+}
+
+type passwordObservation struct {
+	method    string
+	index     int
+	ambiguous bool
+}
+
+func (o *passwordObservation) record(method string, index, count int) {
+	if o == nil {
+		return
+	}
+	// RetryableAuthMethod normally exhausts a method before switching.
+	// An early switch can mean that the server requested another factor.
+	if o.method != "" && o.method != method && o.index+1 < count {
+		o.ambiguous = true
+	}
+	o.method, o.index = method, index
+}
+
 // GetConfig returns the SSH client configuration. Agent connections used by the
 // returned signers remain open until Close or the end of Init's handshake.
 func (m *Streamer) GetConfig(ctx context.Context) (*ssh.ClientConfig, error) {
+	return m.getConfig(ctx, nil)
+}
+
+func (m *Streamer) getConfig(ctx context.Context, observation *passwordObservation) (*ssh.ClientConfig, error) {
 	var agentConnection net.Conn
 	defer func() {
 		if agentConnection != nil {
@@ -656,14 +692,25 @@ func (m *Streamer) GetConfig(ctx context.Context) (*ssh.ClientConfig, error) {
 		}
 	}
 	if len(signers) != 0 {
-		auths = append(auths, ssh.PublicKeys(signers...))
+		auths = append(auths, ssh.PublicKeysCallback(func() ([]ssh.Signer, error) {
+			if observation != nil && observation.method != "" {
+				observation.ambiguous = true
+			}
+			return signers, nil
+		}))
 	}
 
 	// Password-based auth methods go last (keyboard-interactive, then password).
 	passwords := creds.GetPasswords(ctx)
 	if len(passwords) > 0 {
-		auths = append(auths, ssh.RetryableAuthMethod(ssh.KeyboardInteractive(m.passwordKICallbackWrapper(passwords)), len(passwords)))
-		auths = append(auths, ssh.RetryableAuthMethod(ssh.PasswordCallback(m.passwordCallbackWrapper(passwords)), len(passwords)))
+		auths = append(auths, ssh.RetryableAuthMethod(
+			ssh.KeyboardInteractive(m.passwordKICallbackWrapper(passwords, observation)),
+			len(passwords),
+		))
+		auths = append(auths, ssh.RetryableAuthMethod(
+			ssh.PasswordCallback(m.passwordCallbackWrapper(passwords, observation)),
+			len(passwords),
+		))
 	}
 
 	sshConf := ssh.Config{}
@@ -730,7 +777,12 @@ type sshClient interface {
 
 func (m *Streamer) openConnect(ctx context.Context) (sshClient, error) {
 	defer m.closeAgentConnections()
-	conf, err := m.GetConfig(ctx)
+	observer, _ := m.credentials.(PasswordObserver)
+	var observation *passwordObservation
+	if observer != nil {
+		observation = new(passwordObservation)
+	}
+	conf, err := m.getConfig(ctx, observation)
 	if err != nil {
 		return nil, err
 	}
@@ -745,6 +797,9 @@ func (m *Streamer) openConnect(ctx context.Context) (sshClient, error) {
 		conn, err = DialCtx(ctx, m.host, m.port, m.addresses, conf, m.logger)
 	}
 
+	if err == nil && observation != nil && observation.method != "" && !observation.ambiguous {
+		observer.SSHPasswordUsed(observation.method, observation.index)
+	}
 	return conn, err
 }
 
@@ -997,7 +1052,7 @@ func (m *Streamer) startSession() error {
 	return nil
 }
 
-func (m *Streamer) passwordKICallbackWrapper(passwords []credentials.Secret) func(name, instruction string, questions []string, echos []bool) ([]string, error) {
+func (m *Streamer) passwordKICallbackWrapper(passwords []credentials.Secret, observation *passwordObservation) ssh.KeyboardInteractiveChallenge {
 	passwordIndex := 0
 	return func(name, instruction string, questions []string, echos []bool) ([]string, error) {
 		m.logger.Debug("passwordCallback", zap.String("name", name), zap.String("instruction", instruction), zap.Strings("questions", questions))
@@ -1009,19 +1064,21 @@ func (m *Streamer) passwordKICallbackWrapper(passwords []credentials.Secret) fun
 		if passwordIndex >= len(passwords) { // prevent endless loop
 			return nil, gerror.NewAuthException("password auth error")
 		}
+		observation.record("keyboard-interactive", passwordIndex, len(passwords))
 		password := passwords[passwordIndex]
 		passwordIndex++
 		return []string{password.Value()}, nil
 	}
 }
 
-func (m *Streamer) passwordCallbackWrapper(passwords []credentials.Secret) func() (secret string, err error) {
+func (m *Streamer) passwordCallbackWrapper(passwords []credentials.Secret, observation *passwordObservation) func() (secret string, err error) {
 	passwordIndex := 0
 	return func() (secret string, err error) {
 		m.logger.Debug("passwordCallback", zap.Int("passwordIndex", passwordIndex))
 		if passwordIndex >= len(passwords) { // prevent endless loop
 			return "", gerror.NewAuthException("password auth error")
 		}
+		observation.record("password", passwordIndex, len(passwords))
 		password := passwords[passwordIndex]
 		passwordIndex++
 		return password.Value(), nil

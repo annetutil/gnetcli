@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/pem"
 	"errors"
 	"net"
 	"os"
@@ -202,6 +203,11 @@ func newTestSSHServer(t *testing.T, signer gossh.Signer, acceptKey bool) int {
 		}
 		return nil, errors.New("key rejected")
 	}}
+	return serveTestSSH(t, signer, config)
+}
+
+func serveTestSSH(t *testing.T, signer gossh.Signer, config *gossh.ServerConfig) int {
+	t.Helper()
 	config.AddHostKey(signer)
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -228,4 +234,118 @@ func newTestSSHServer(t *testing.T, signer gossh.Signer, acceptKey bool) int {
 		}
 	}()
 	return listener.Addr().(*net.TCPAddr).Port
+}
+
+type passwordAttempt struct {
+	method string
+	index  int
+}
+
+type observedCredentials struct {
+	credentials.Credentials
+	events []passwordAttempt
+}
+
+func (c *observedCredentials) SSHPasswordUsed(method string, index int) {
+	c.events = append(c.events, passwordAttempt{method: method, index: index})
+}
+
+func TestSSHPasswordObservation(t *testing.T) {
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	signer, err := gossh.NewSignerFromKey(key)
+	require.NoError(t, err)
+	encoded, err := gossh.MarshalPrivateKey(key, "")
+	require.NoError(t, err)
+	base := credentials.NewSimpleCredentials(
+		credentials.WithUsername("test"),
+		credentials.WithPrivateKey(pem.EncodeToMemory(encoded)),
+		credentials.WithPasswords([]credentials.Secret{"first", "second"}),
+	)
+
+	rejected := errors.New("rejected")
+	password := func(want string) func(gossh.ConnMetadata, []byte) (*gossh.Permissions, error) {
+		return func(_ gossh.ConnMetadata, data []byte) (*gossh.Permissions, error) {
+			if string(data) == want {
+				return nil, nil
+			}
+			return nil, rejected
+		}
+	}
+	interactive := func(want string) func(gossh.ConnMetadata, gossh.KeyboardInteractiveChallenge) (*gossh.Permissions, error) {
+		return func(_ gossh.ConnMetadata, ask gossh.KeyboardInteractiveChallenge) (*gossh.Permissions, error) {
+			answers, err := ask("", "", []string{"Password: "}, []bool{false})
+			if err != nil {
+				return nil, err
+			}
+			if len(answers) == 1 && answers[0] == want {
+				return nil, nil
+			}
+			return nil, rejected
+		}
+	}
+	acceptKey := func(gossh.ConnMetadata, gossh.PublicKey) (*gossh.Permissions, error) {
+		return nil, nil
+	}
+	afterPassword := func(next gossh.ServerAuthCallbacks) gossh.ServerConfig {
+		return gossh.ServerConfig{PasswordCallback: func(gossh.ConnMetadata, []byte) (*gossh.Permissions, error) {
+			return nil, &gossh.PartialSuccessError{Next: next}
+		}}
+	}
+
+	for _, tc := range []struct {
+		name   string
+		server gossh.ServerConfig
+		want   []passwordAttempt
+		fail   bool
+	}{
+		{
+			name:   "fallback",
+			server: gossh.ServerConfig{PasswordCallback: password("second")},
+			want:   []passwordAttempt{{"password", 1}},
+		},
+		{
+			name:   "interactive fallback",
+			server: gossh.ServerConfig{KeyboardInteractiveCallback: interactive("second")},
+			want:   []passwordAttempt{{"keyboard-interactive", 1}},
+		},
+		{
+			name:   "switch to primary",
+			server: gossh.ServerConfig{KeyboardInteractiveCallback: interactive("reject"), PasswordCallback: password("first")},
+			want:   []passwordAttempt{{"password", 0}},
+		},
+		{
+			name:   "all passwords rejected",
+			server: gossh.ServerConfig{PasswordCallback: password("reject")},
+			fail:   true,
+		},
+		{
+			name:   "key preferred over password",
+			server: gossh.ServerConfig{PublicKeyCallback: acceptKey, PasswordCallback: password("first")},
+		},
+		{
+			name:   "interactive after password",
+			server: afterPassword(gossh.ServerAuthCallbacks{KeyboardInteractiveCallback: interactive("first")}),
+		},
+		{
+			name:   "key after password",
+			server: afterPassword(gossh.ServerAuthCallbacks{PublicKeyCallback: acceptKey}),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			port := serveTestSSH(t, signer, &tc.server)
+			creds := &observedCredentials{Credentials: base}
+			s := NewStreamer("127.0.0.1", creds, WithPort(port))
+			t.Cleanup(s.Close)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			err := s.Init(ctx)
+			if tc.fail {
+				require.ErrorContains(t, err, "unable to authenticate")
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, tc.want, creds.events)
+		})
+	}
 }
