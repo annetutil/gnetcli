@@ -788,15 +788,18 @@ func (m *Streamer) openConnect(ctx context.Context) (sshClient, error) {
 	if err != nil {
 		return nil, err
 	}
+	var conn sshClient
 	if m.tunnel != nil {
-		return m.dialTunnel(ctx, conf)
-	}
-	if len(m.controlFile) > 0 {
+		conn, err = m.dialTunnel(ctx, conf)
+	} else if len(m.controlFile) > 0 {
 		m.logger.Debug("dial control master", zap.String("controlFile", m.controlFile))
 		// TODO: add support additionalEndpoints
-		return OpenControl(m.controlFile)
+		conn, err = OpenControl(m.controlFile)
+	} else {
+		conn, err = dialCtx(ctx, m.host, m.port, m.addresses, conf, m.logger, m.authObserver)
 	}
-	return dialCtx(ctx, m.host, m.port, m.addresses, conf, m.logger, m.authObserver)
+
+	return conn, err
 }
 
 func (m *Streamer) dialTunnel(ctx context.Context, conf *ssh.ClientConfig) (*ssh.Client, error) {
@@ -1044,7 +1047,7 @@ func (m *Streamer) startSession() error {
 	return nil
 }
 
-func (m *Streamer) passwordKICallbackWrapper(passwords []credentials.Secret, observer AuthObserver) ssh.KeyboardInteractiveChallenge {
+func (m *Streamer) passwordKICallbackWrapper(passwords []credentials.Secret, observer AuthObserver) func(name, instruction string, questions []string, echos []bool) ([]string, error) {
 	passwordIndex := 0
 	return func(name, instruction string, questions []string, echos []bool) ([]string, error) {
 		m.logger.Debug("passwordCallback", zap.String("name", name), zap.String("instruction", instruction), zap.Strings("questions", questions))
@@ -1369,14 +1372,16 @@ func DialConnCtx(ctx context.Context, conn net.Conn, addr string, config *ssh.Cl
 
 // SSHSignersLogger wraps ssh.Signer interface in order to log actions related to keys
 type SSHSignersLogger struct {
-	s        ssh.Signer
-	log      *zap.Logger
+	s   ssh.Signer
+	log *zap.Logger
+
 	onSigned signCallback
 }
 
 type SSHSignersLoggerAlgorithmSigner struct {
-	s        ssh.AlgorithmSigner
-	log      *zap.Logger
+	s   ssh.AlgorithmSigner
+	log *zap.Logger
+
 	onSigned signCallback
 }
 
@@ -1418,8 +1423,9 @@ func NewSSHSignersAlgorithmSignerLogger(s ssh.AlgorithmSigner, logger *zap.Logge
 }
 
 type SSHMultiSignersLoggerAlgorithmSigner struct {
-	s        ssh.MultiAlgorithmSigner
-	log      *zap.Logger
+	s   ssh.MultiAlgorithmSigner
+	log *zap.Logger
+
 	onSigned signCallback
 }
 
