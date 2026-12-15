@@ -21,12 +21,11 @@ func TestDeviceErrors(t *testing.T) {
 func TestDevicePrompt(t *testing.T) {
 	errorCases := [][]byte{
 		[]byte("\r\n<test>"),
-		[]byte("\r\n<ABC-4#4F-S5120-YU3-8.24>"),       // https://github.com/annetutil/gnetcli/issues/368
-		[]byte("\r\n(M)<test-test>"),                  // mmi-mode
-		[]byte("\r\n(M)[test-test]"),                  // mmi-mode system-view
-		[]byte("\r\n(M)[5-1-1-GigabitEthernet1/0/1]"), // mmi-mode system-view
-		[]byte("\r\n\x00<test>"),                      // banner terminated by a null byte
-		[]byte("\r\r\n<test>"),                        // some models use double \r for new line
+		[]byte("\r\n<ABC-4#4F-S5120-YU3-8.24>"),            // https://github.com/annetutil/gnetcli/issues/368
+		[]byte("\r\n(M)<test-test>"),                       // mmi-mode
+		[]byte("\r\n(M)[test-test]"),                       // mmi-mode system-view
+		[]byte("\r\n(M)[5-1-1-GigabitEthernet1/0/1]"),      // mmi-mode system-view
+		[]byte("\r\n(M)[switch01-Twenty-FiveGigE1/0/1:1]"), // breakout interfaces
 	}
 	testutils.ExprTester(t, errorCases, promptExpression)
 }

@@ -13,6 +13,7 @@ import (
 
 	"github.com/annetutil/gnetcli/pkg/streamer"
 	"github.com/annetutil/gnetcli/pkg/testutils/mock"
+	"github.com/annetutil/gnetcli/pkg/trace"
 	"github.com/stretchr/testify/require"
 )
 
@@ -78,6 +79,117 @@ func TestInitLoginResponse(t *testing.T) {
 	}
 }
 
+func TestInitSpy(t *testing.T) {
+	for _, initial := range []string{ansSpy, ansAttached, ansReadOnly, "[console is read-only]\r\n"} {
+		t.Run(initial, func(t *testing.T) {
+			client, server := net.Pipe()
+			t.Cleanup(func() { _ = client.Close(); _ = server.Close() })
+			require.NoError(t, server.SetDeadline(time.Now().Add(5*time.Second)))
+			response := ansOk
+			if initial == ansAttached {
+				response = "[spying]\r\n"
+			}
+			dialog := []mock.Action{
+				mock.Send("ok\r\n"), mock.Expect("login anonymous\r\n"), mock.Send("ok\r\n"),
+				mock.Expect("call ttyS1\r\n"), mock.Send(initial),
+				mock.Expect("\x05cs"), mock.Send(response),
+				mock.Expect("\x05c="), mock.Send(ansUp),
+				mock.Expect("\x05c;"), mock.Send(ansConnected),
+				mock.Send("boot output"),
+			}
+			done := make(chan error, 1)
+			go func() {
+				for _, action := range dialog {
+					if err := action.Exec(server); err != nil {
+						done <- err
+						return
+					}
+				}
+				extra, err := io.ReadAll(server)
+				if err == nil && len(extra) != 0 {
+					err = fmt.Errorf("unexpected observer input: %q", extra)
+				}
+				done <- err
+			}()
+			connection := NewStreamer("unused", "ttyS1", nil, nil,
+				WithSSHTunnelConn(&consoleTestTunnel{conn: client}), WithForceAttache(), WithSpeed(9600))
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			require.NoError(t, connection.InitSpy(ctx))
+			result, err := connection.XRead(ctx, len("boot output"), time.Second, nil)
+			require.NoError(t, err)
+			require.Equal(t, "boot output", string(result.BytesRes))
+			connection.Close()
+			require.NoError(t, <-done)
+		})
+	}
+}
+
+func TestSetSpy(t *testing.T) {
+	for _, refusal := range []string{"", "[no, alice is attached]\r\n", "[console is read-only]\r\n", "[read-only]\r\n"} {
+		t.Run(refusal, func(t *testing.T) {
+			client, server := net.Pipe()
+			t.Cleanup(func() { _ = client.Close(); _ = server.Close() })
+			require.NoError(t, server.SetDeadline(time.Now().Add(5*time.Second)))
+			dialog := []mock.Action{
+				mock.Send(ok), mock.Expect("login anonymous\r\n"), mock.Send(ok),
+				mock.Expect("call ttyS1\r\n"), mock.Send(ansSpy),
+				mock.Expect("\x05cs"), mock.Send(ansOk),
+				mock.Expect("\x05c="), mock.Send(ansUp),
+				mock.Expect("\x05c;"), mock.Send(ansConnected),
+			}
+			if refusal != "" {
+				dialog = append(dialog, mock.Expect("\x05ca"), mock.Send("boot\r\n"+refusal),
+					mock.Expect("\x05cs"), mock.Send(ansOk))
+			}
+			dialog = append(dialog,
+				mock.Expect("\x05ca"), mock.Send("prompt>"+ansAttached+"after"),
+				mock.Expect("\x05ca"), mock.Send("[ok (nologging)]\r\n"),
+				mock.Expect("show clock\r"), mock.Send("clock\r\n"),
+				mock.Expect("\x05cs"), mock.Send("[spying]\r\n"),
+			)
+			done := make(chan error, 1)
+			go func() {
+				for _, action := range dialog {
+					if err := action.Exec(server); err != nil {
+						done <- err
+						return
+					}
+				}
+				extra, err := io.ReadAll(server)
+				if err == nil && len(extra) != 0 {
+					err = fmt.Errorf("unexpected console input: %q", extra)
+				}
+				done <- err
+			}()
+			connection := NewStreamer("unused", "ttyS1", nil, nil,
+				WithSSHTunnelConn(&consoleTestTunnel{conn: client}), WithForceAttache())
+			t.Cleanup(connection.Close)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			require.NoError(t, connection.InitSpy(ctx))
+			if refusal != "" {
+				require.ErrorIs(t, connection.SetSpy(ctx, false), &ConsolePortIsLockedException{})
+				data, err := connection.XRead(ctx, len("boot\r\n"), time.Second, nil)
+				require.NoError(t, err)
+				require.Equal(t, "boot\r\n", string(data.BytesRes))
+			}
+			require.NoError(t, connection.SetSpy(ctx, false))
+			data, err := connection.XRead(ctx, len("prompt>after"), time.Second, nil)
+			require.NoError(t, err)
+			require.Equal(t, "prompt>after", string(data.BytesRes))
+			require.NoError(t, connection.SetSpy(ctx, false))
+			require.NoError(t, connection.Write([]byte("show clock\r")))
+			data, err = connection.XRead(ctx, len("clock\r\n"), time.Second, nil)
+			require.NoError(t, err)
+			require.Equal(t, "clock\r\n", string(data.BytesRes))
+			require.NoError(t, connection.SetSpy(ctx, true))
+			connection.Close()
+			require.NoError(t, <-done)
+		})
+	}
+}
+
 func TestPrependBufferReturnsConsumedBytesToNextRead(t *testing.T) {
 	consoleStreamer := NewStreamer("unused", "ttyS1", nil, nil)
 	consoleStreamer.PrependBuffer([]byte("Password:"))
@@ -110,6 +222,77 @@ func TestReadSomeReturnsAllCurrentlyBufferedData(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []byte("abcd"), data)
 	require.Equal(t, []byte("ef"), consoleStreamer.bufferExtra)
+}
+
+func TestReadFilterAlsoAppliesToByteReads(t *testing.T) {
+	const noise = "[noise]\r\n"
+	const input = "a" + noise + "b"
+	for _, tc := range []struct {
+		name string
+		read func(*Streamer, context.Context, int) ([]byte, error)
+	}{
+		{name: "Read", read: (*Streamer).Read},
+		{name: "ReadSome", read: (*Streamer).ReadSome},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := NewStreamer("unused", "ttyS1", nil, nil)
+			s.SetReadFilter(streamer.NewReadFilter(func(data []byte) (int, int) {
+				if at := bytes.Index(data, []byte(noise)); at >= 0 {
+					return at, at + len(noise)
+				}
+				return len(data), len(data)
+			}, time.Second))
+			s.buffer = make(chan []byte, 1)
+			s.buffer <- []byte(input)
+			close(s.buffer)
+			var raw []byte
+			s.SetTrace(func(operation trace.Operation, data []byte) {
+				if operation == trace.Read {
+					raw = append(raw, data...)
+				}
+			})
+
+			got, err := tc.read(s, context.Background(), 2)
+
+			require.NoError(t, err)
+			require.Equal(t, "ab", string(got))
+			require.Empty(t, s.GetBuffer())
+			require.Equal(t, input, string(raw))
+		})
+	}
+}
+
+func TestResetReadFilterFlushesPending(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		reset func(*Streamer)
+		want  string
+	}{
+		{name: "FlushBuffer discards pending bytes", reset: (*Streamer).FlushBuffer},
+		{name: "disabling the filter preserves pending bytes", reset: func(s *Streamer) { s.SetReadFilter(nil) }, want: "prefix[noi"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := NewStreamer("unused", "ttyS1", nil, nil)
+			require.NoError(t, s.PrependBuffer([]byte("prefix[noi")))
+			filter := streamer.NewReadFilter(func(data []byte) (int, int) {
+				if at := bytes.Index(data, []byte("[noi")); at >= 0 {
+					return at, at
+				}
+				return len(data), len(data)
+			}, time.Second)
+			s.SetReadFilter(filter)
+			require.Equal(t, []byte("[noi"), filter.Pending())
+
+			tc.reset(s)
+
+			require.Empty(t, filter.Pending())
+			require.Equal(t, tc.want, string(s.GetBuffer()))
+			require.NoError(t, s.PrependBuffer([]byte("next")))
+			got, err := s.Read(context.Background(), len("next"+tc.want))
+			require.NoError(t, err)
+			require.Equal(t, "next"+tc.want, string(got))
+		})
+	}
 }
 
 func TestReadSomeRejectsNonPositiveMaximum(t *testing.T) {

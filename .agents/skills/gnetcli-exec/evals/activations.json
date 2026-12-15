@@ -1,0 +1,18 @@
+[
+  {
+    "query": "Run /system resource print on my MikroTik using gnetcli and the existing SSH agent.",
+    "should_trigger": true
+  },
+  {
+    "query": "Execute show version through the local gnetcli checkout, not a gRPC service.",
+    "should_trigger": true
+  },
+  {
+    "query": "Add a new vendor driver and mock SSH dialogs to gnetcli.",
+    "should_trigger": false
+  },
+  {
+    "query": "Deploy a gnetcli gRPC server behind a load balancer.",
+    "should_trigger": false
+  }
+]

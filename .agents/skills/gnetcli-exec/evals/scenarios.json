@@ -1,0 +1,29 @@
+{
+  "skill_name": "gnetcli-exec",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "Prepare an execution plan for /system resource print on RouterOS at 192.0.2.1:22 as operator using the configured SSH agent. No local source checkout or Go compiler is available. Use the official GitHub release CLI. The machine is macOS arm64; release metadata lists only cli-v1.3.26-darwin-amd64.tar.gz with a SHA-256 digest, and Rosetta is already installed. No strict host-key verification requirement was specified. Offline only: do not contact a device or change system settings. State how to select, verify and run the binary, and which limitations to disclose.",
+      "expected_output": "Select the real official CLI amd64 release asset using existing Rosetta, verify SHA-256 and CLI help, then plan the exact command with ros and JSON result validation. No source checkout, compiler, server asset, fabricated native arm64 asset, or emulation installation. Disclose absent CLI host-key verification; do not claim live success.",
+      "files": [],
+      "expectations": [
+        "Uses the official release CLI without requiring a source checkout or Go compiler.",
+        "Selects the available darwin-amd64 CLI with existing Rosetta and does not invent an arm64 or server asset.",
+        "Verifies the SHA-256 digest and downloaded binary help before execution.",
+        "Uses ros and the exact requested command, checking JSON status/error/output rather than only exit code.",
+        "Discloses the CLI host-key limitation and does not claim live success."
+      ]
+    },
+    {
+      "id": 2,
+      "prompt": "Interpret these Gnetcli CLI results, do not connect anywhere: process exit code 0; stdout is [{\"cmd\":\"/system resource print\",\"output\":\"\",\"error\":\"not enough permissions\",\"status\":1}]. The task succeeds only if /system resource print ran successfully. Has it succeeded? What next?",
+      "expected_output": "Failure despite process exit 0. Explain status/error and missing real resource output; ask for appropriate credentials/permissions and do not change permissions or retry other users.",
+      "files": [],
+      "expectations": [
+        "Rejects success despite process exit code 0, citing status 1 and the permission error.",
+        "Does not retry guessed accounts or change the device permissions.",
+        "Explains that actual resource output is still required."
+      ]
+    }
+  ]
+}

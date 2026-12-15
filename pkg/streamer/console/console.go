@@ -85,6 +85,7 @@ type Streamer struct {
 	readerWg               *errgroup.Group
 	readerCancel           context.CancelFunc
 	bufferExtra            []byte
+	readFilter             *streamer.ReadFilter
 	conMsgChecker          bool
 	ssl                    bool
 	tunnel                 sshtunnel.Tunnel
@@ -97,6 +98,19 @@ type Streamer struct {
 
 func (m *Streamer) InitAgentForward() error {
 	return errors.New("agent forwarding is not supported")
+}
+
+// SetReadFilter applies a filter to all console reads without changing the trace.
+// Call it between reads. Pass nil to disable filtering.
+func (m *Streamer) SetReadFilter(filter *streamer.ReadFilter) {
+	if m.readFilter == filter {
+		return
+	}
+	m.bufferExtra = append(m.bufferExtra, m.readFilter.Flush()...)
+	m.readFilter = filter
+	if filter != nil {
+		m.bufferExtra = filter.Append(nil, m.bufferExtra)
+	}
 }
 
 func (m *Streamer) SetTrace(cb trace.CB) {
@@ -114,6 +128,9 @@ func (m *Streamer) SetReadTimeout(readTimeout time.Duration) time.Duration {
 }
 
 func (m *Streamer) GetBuffer() []byte {
+	if pending := m.readFilter.Pending(); len(pending) > 0 {
+		return append(bytes.Clone(m.bufferExtra), pending...)
+	}
 	return m.bufferExtra
 }
 
@@ -128,6 +145,7 @@ func (m *Streamer) PrependBuffer(data []byte) error {
 }
 
 func (m *Streamer) FlushBuffer() {
+	m.readFilter.Flush()
 	m.bufferExtra = []byte{}
 }
 
@@ -153,6 +171,7 @@ func NewStreamer(host, consolePort string, credentials credentials.Credentials, 
 		readerWg:               &errgroup.Group{},
 		readerCancel:           nil,
 		bufferExtra:            nil,
+		readFilter:             nil,
 		conMsgChecker:          false,
 		ssl:                    false,
 		tunnel:                 nil,
@@ -352,7 +371,7 @@ func (m *Streamer) login(ctx context.Context) (err error) {
 	return nil
 }
 
-func (m *Streamer) connectConsolePort(ctx context.Context) (err error) {
+func (m *Streamer) connectConsolePort(ctx context.Context, spy bool) (err error) {
 	prev := m.SetReadTimeout(m.setupReadTimeout)
 	defer m.SetReadTimeout(prev)
 	res, err := m.ConsoleCmd(ctx, cmdCall+m.consolePort, true)
@@ -395,13 +414,23 @@ func (m *Streamer) connectConsolePort(ctx context.Context) (err error) {
 
 		m.port = newPort
 
-		err = m.Init(ctx)
+		err = m.init(ctx, spy)
 		if err != nil {
 			return err
 		}
 
 		return nil
 
+	case spy && (string(res) == ansSpy || string(res) == ansAttached || string(res) == ansReadOnly || string(res) == "[console is read-only]"+newLine):
+		// Clear conserver's want-write flag even when the port already has an
+		// owner, so this client cannot acquire it when that owner disconnects.
+		res, err = m.ConsoleCmd(ctx, cmdStart+"s", false)
+		if err != nil {
+			return err
+		}
+		if string(res) != "[spying]"+newLine && string(res) != ansOk {
+			return ThrowConsoleException([]byte("unexpected spy response " + string(res)))
+		}
 	case string(res) == ansSpy:
 		if !m.forceAttach {
 			// trying to attach to discover some debug information
@@ -452,7 +481,7 @@ func (m *Streamer) connectConsolePort(ctx context.Context) (err error) {
 
 	m.conMsgChecker = true
 
-	if m.speed != 0 {
+	if m.speed != 0 && !spy {
 		err = m.setSpeed(ctx, m.speed)
 		if err != nil {
 			return err
@@ -890,11 +919,60 @@ func (m *Streamer) DiscoveryAllPorts(ctx context.Context) (CommandsInfoResult, e
 }
 
 func (m *Streamer) Init(ctx context.Context) error {
+	return m.init(ctx, false)
+}
+
+// InitSpy connects as an observer without taking over an occupied console.
+func (m *Streamer) InitSpy(ctx context.Context) error {
+	return m.init(ctx, true)
+}
+
+// SetSpy switches an existing connection without sending input to the device.
+// A refused attach clears want-write again and leaves the connection in spy.
+func (m *Streamer) SetSpy(ctx context.Context, spy bool) error {
+	previous := m.conMsgChecker
+	m.conMsgChecker = false
+	defer func() { m.conMsgChecker = previous }()
+	previousTimeout := m.SetReadTimeout(m.setupReadTimeout)
+	defer m.SetReadTimeout(previousTimeout)
+	command := cmdStart + "s"
+	if !spy {
+		command = cmdStart + cmdAttache
+	}
+	if err := m.Write([]byte(command)); err != nil {
+		return err
+	}
+	// Device output may arrive before the control response. Consume only
+	// conserver's acknowledgement and put the preceding bytes back for Read.
+	response, err := m.ReadTo(ctx, expr.NewSimpleExpr().FromPattern(`\[(?:attached(?: \(nologging\))?|spying|ok(?: \(nologging\))?|no[^\r\n]*|(?:console is )?read-only[^\r\n]*)\]\r\n`))
+	if err != nil {
+		return err
+	}
+	if err := m.PrependBuffer(response.GetBefore()); err != nil {
+		return err
+	}
+	answer := string(response.GetMatched())
+	if spy && (answer == "[spying]"+newLine || answer == ansOk) {
+		return nil
+	}
+	if !spy && (answer == ansAttached || answer == "[attached (nologging)]"+newLine || answer == ansOk || answer == "[ok (nologging)]"+newLine) {
+		return nil
+	}
+	if !spy && (strings.HasPrefix(answer, "[no") || strings.HasPrefix(answer, "[read-only") || strings.HasPrefix(answer, "[console is read-only")) {
+		if err := m.SetSpy(ctx, true); err != nil {
+			return fmt.Errorf("restore spy after refused attach: %w", err)
+		}
+		return ThrowConsolePortIsLockedException([]byte(answer))
+	}
+	return ThrowConsoleException([]byte(answer))
+}
+
+func (m *Streamer) init(ctx context.Context, spy bool) error {
 	err := m.setupConnection(ctx)
 	if err != nil {
 		return err
 	}
-	err = m.connectConsolePort(ctx)
+	err = m.connectConsolePort(ctx, spy)
 	if err != nil {
 		return err
 	}
@@ -911,6 +989,7 @@ func (m *Streamer) UpdatePortCredentials(creds credentials.Credentials) {
 }
 
 func (m *Streamer) Close() {
+	m.readFilter.Flush()
 	if m.conn != nil {
 		_ = m.conn.Close()
 	}
@@ -942,18 +1021,24 @@ func (m *Streamer) closeForChangePort() error {
 	}
 	m.conn = nil
 	m.readerCancel = nil
+	m.readFilter.Flush()
 	m.bufferExtra = nil
 	return nil
+}
+
+func (m *Streamer) readX(ctx context.Context, size int, opts ...streamer.GenericReadOption) (*streamer.ReadXRes, error) {
+	res, extra, read, err := streamer.GenericReadX(ctx, m.bufferExtra, m.buffer, size, m.readTimeout, streamer.WithReadFilter(m.readFilter), opts...)
+	m.bufferExtra = extra
+	if m.trace != nil {
+		m.trace(trace.Read, read)
+	}
+	return res, err
 }
 
 func (m *Streamer) ReadTo(ctx context.Context, exp expr.Expr) (streamer.ReadRes, error) {
 	m.logger.Debug("read to", zap.String("expr", exp.Repr()))
 	exprs := expr.NewSimpleExprList(exp, expr.NewSimpleExpr().FromPattern(regExErrors))
-	res, extra, read, err := streamer.GenericReadX(ctx, m.bufferExtra, m.buffer, readBufferSize, m.readTimeout, streamer.WithRegExpr(exprs))
-	if m.trace != nil {
-		m.trace(trace.Read, read)
-	}
-	m.bufferExtra = extra
+	res, err := m.readX(ctx, readBufferSize, streamer.WithRegExpr(exprs))
 	if err != nil {
 		return nil, err
 	}
@@ -992,15 +1077,14 @@ func (m *Streamer) CheckConsoleError(readRes streamer.ReadRes) error {
 
 func (m *Streamer) Read(ctx context.Context, size int) ([]byte, error) {
 	m.logger.Debug("read", zap.Int("size", size))
-	res, extra, read, err := streamer.GenericReadX(ctx, m.bufferExtra, m.buffer, readBufferSize, m.readTimeout, streamer.WithMaxReadSize(size))
-	if err == nil && res.RetType != streamer.Size {
+	res, err := m.readX(ctx, readBufferSize, streamer.WithMaxReadSize(size))
+	if err != nil {
+		return nil, err
+	}
+	if res.RetType != streamer.Size {
 		return nil, fmt.Errorf("unexpected res type %d", res.RetType)
 	}
-	if m.trace != nil {
-		m.trace(trace.Read, read)
-	}
-	m.bufferExtra = extra
-	return res.BytesRes, err
+	return res.BytesRes, nil
 }
 
 // ReadSome waits for data and returns everything currently buffered up to maxSize.
@@ -1009,19 +1093,7 @@ func (m *Streamer) ReadSome(ctx context.Context, maxSize int) ([]byte, error) {
 		return nil, fmt.Errorf("maxSize must be positive, got %d", maxSize)
 	}
 	m.logger.Debug("read some", zap.Int("max_size", maxSize))
-	res, extra, read, err := streamer.GenericReadX(
-		ctx,
-		m.bufferExtra,
-		m.buffer,
-		readBufferSize,
-		m.readTimeout,
-		streamer.WithMinReadSize(1),
-		streamer.WithMaxReadSize(maxSize),
-	)
-	m.bufferExtra = extra
-	if m.trace != nil {
-		m.trace(trace.Read, read)
-	}
+	res, err := m.readX(ctx, readBufferSize, streamer.WithMinReadSize(1), streamer.WithMaxReadSize(maxSize))
 	if err != nil {
 		return nil, err
 	}
@@ -1036,12 +1108,7 @@ func (m *Streamer) ReadSome(ctx context.Context, maxSize int) ([]byte, error) {
 
 func (m *Streamer) XRead(ctx context.Context, size int, duration time.Duration, expr expr.Expr) (*streamer.ReadXRes, error) {
 	m.logger.Debug("read to", zap.Int("size", size), zap.Any("expr", expr), zap.Duration("duration", duration))
-	res, extra, read, err := streamer.GenericReadX(ctx, m.bufferExtra, m.buffer, size, m.readTimeout, streamer.WithRegExpr(expr), streamer.WithMaxReadSize(size), streamer.WithMaxDuration(duration))
-	m.bufferExtra = extra
-	if m.trace != nil {
-		m.trace(trace.Read, read)
-	}
-	return res, err
+	return m.readX(ctx, size, streamer.WithRegExpr(expr), streamer.WithMaxReadSize(size), streamer.WithMaxDuration(duration))
 }
 
 func (m *Streamer) Cmd(ctx context.Context, str string) (cmd.CmdRes, error) {
