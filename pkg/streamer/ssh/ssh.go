@@ -144,6 +144,7 @@ type Streamer struct {
 	port                   int
 	addresses              []net.IP
 	credentials            credentials.Credentials
+	authObserver           AuthObserver
 	logger                 *zap.Logger
 	conn                   sshClient
 	agentConnections       []net.Conn
@@ -457,6 +458,30 @@ func WithOnConfig(fn func(*ssh.ClientConfig) error) StreamerOption {
 	}
 }
 
+// AuthObserver receives synchronous callbacks in the order they occur during
+// Init. Indices are zero-based and refer to credentials after interception.
+// An attempt does not indicate whether the server accepted the credential.
+type AuthObserver interface {
+	// PasswordOffered reports a password supplied to the SSH client for
+	// "password" or "keyboard-interactive". The index is in GetPasswords.
+	PasswordOffered(method string, index int)
+	// KeySigned reports a signature made with a key from GetPrivateKeys.
+	// Public key probes and keys from an SSH agent have no such event.
+	KeySigned(index int)
+	// AuthFinished reports the result of the SSH handshake once, after all
+	// attempts. A non-nil error can also indicate a transport failure.
+	AuthFinished(err error)
+}
+
+// WithAuthAttemptObserver observes the built-in authentication methods of
+// this streamer. No events are emitted if Init never starts a handshake,
+// for example when reusing a control connection.
+func WithAuthAttemptObserver(observer AuthObserver) StreamerOption {
+	return func(h *Streamer) {
+		h.authObserver = observer
+	}
+}
+
 // WithSSHTunnel sets tunnel as ssh proxy. We do not close after usage because it can be shared with other connections.
 func WithSSHTunnel(tunnel Tunnel) StreamerOption {
 	return func(h *Streamer) {
@@ -589,63 +614,13 @@ func copySessionOutput(ctx context.Context, stdout io.Reader, stderr io.Reader) 
 	return stdoutBuffer.Bytes(), stderrBuffer.Bytes(), nil
 }
 
-// AuthObserver can be implemented by the credentials passed to NewStreamer.
-// After a successful SSH handshake, Init reports at most one credential used
-// by the built-in authentication methods. The zero-based index refers to
-// GetPrivateKeys for "publickey" or GetPasswords for "password" and
-// "keyboard-interactive", after any credentials interceptor.
-//
-// Agent keys have no index. Multiple signatures, a signature combined with
-// a password, or an early switch between password methods suppress the report.
-// The SSH client does not expose every partial success, so a nonzero index
-// alone cannot prove that the server rejected an earlier credential.
-type AuthObserver interface {
-	SSHAuthUsed(method string, index int)
-}
-
-type authObservation struct {
-	method    string
-	index     int
-	ambiguous bool
-}
-
-func (o *authObservation) recordPassword(method string, index, count int) {
-	if o == nil {
-		return
-	}
-	// RetryableAuthMethod normally exhausts a method before switching.
-	// An early switch can mean that the server requested another factor.
-	if o.method == "publickey" || (o.method != "" && o.method != method && o.index+1 < count) {
-		o.ambiguous = true
-	}
-	o.method, o.index = method, index
-}
-
-const agentKeyIndex = -1
-
-type keyObservation struct {
-	auth  *authObservation
-	index int
-}
-
-func (k keyObservation) signed(sig *ssh.Signature, err error) (*ssh.Signature, error) {
-	// A public key can be probed and rejected without ever signing.
-	if err == nil && k.auth != nil {
-		if k.index == agentKeyIndex || k.auth.method != "" {
-			k.auth.ambiguous = true
-		}
-		k.auth.method, k.auth.index = "publickey", k.index
-	}
-	return sig, err
-}
-
 // GetConfig returns the SSH client configuration. Agent connections used by the
 // returned signers remain open until Close or the end of Init's handshake.
 func (m *Streamer) GetConfig(ctx context.Context) (*ssh.ClientConfig, error) {
 	return m.getConfig(ctx, nil)
 }
 
-func (m *Streamer) getConfig(ctx context.Context, observation *authObservation) (*ssh.ClientConfig, error) {
+func (m *Streamer) getConfig(ctx context.Context, observer AuthObserver) (*ssh.ClientConfig, error) {
 	var agentConnection net.Conn
 	defer func() {
 		if agentConnection != nil {
@@ -688,7 +663,11 @@ func (m *Streamer) getConfig(ctx context.Context, observation *authObservation) 
 				continue
 			}
 		}
-		signers = append(signers, wrapSigner(signer, m.logger, keyObservation{auth: observation, index: i}))
+		var onSigned signCallback
+		if observer != nil {
+			onSigned = func() { observer.KeySigned(i) }
+		}
+		signers = append(signers, wrapSigner(signer, m.logger, onSigned))
 	}
 	if agentSocket := creds.GetAgentSocket(); len(agentSocket) != 0 {
 		var d net.Dialer
@@ -706,7 +685,7 @@ func (m *Streamer) getConfig(ctx context.Context, observation *authObservation) 
 			m.logger.Info("empty agent signers list", zap.String("agent_socket", agentSocket))
 		}
 		for _, s := range agentSigners {
-			signers = append(signers, wrapSigner(s, m.logger, keyObservation{auth: observation, index: agentKeyIndex}))
+			signers = append(signers, wrapSigner(s, m.logger, nil))
 		}
 	}
 	if len(signers) != 0 {
@@ -717,11 +696,11 @@ func (m *Streamer) getConfig(ctx context.Context, observation *authObservation) 
 	passwords := creds.GetPasswords(ctx)
 	if len(passwords) > 0 {
 		auths = append(auths, ssh.RetryableAuthMethod(
-			ssh.KeyboardInteractive(m.passwordKICallbackWrapper(passwords, observation)),
+			ssh.KeyboardInteractive(m.passwordKICallbackWrapper(passwords, observer)),
 			len(passwords),
 		))
 		auths = append(auths, ssh.RetryableAuthMethod(
-			ssh.PasswordCallback(m.passwordCallbackWrapper(passwords, observation)),
+			ssh.PasswordCallback(m.passwordCallbackWrapper(passwords, observer)),
 			len(passwords),
 		))
 	}
@@ -773,19 +752,28 @@ func (m *Streamer) closeAgentConnections() {
 	}
 }
 
-func wrapSigner(signer ssh.Signer, logger *zap.Logger, key keyObservation) ssh.Signer {
+type signCallback func()
+
+func (notify signCallback) result(sig *ssh.Signature, err error) (*ssh.Signature, error) {
+	if err == nil && notify != nil {
+		notify()
+	}
+	return sig, err
+}
+
+func wrapSigner(signer ssh.Signer, logger *zap.Logger, onSigned signCallback) ssh.Signer {
 	switch v := signer.(type) {
 	case ssh.MultiAlgorithmSigner:
 		s := NewSSHMultiSignersAlgorithmSignerLogger(v, logger)
-		s.key = key
+		s.onSigned = onSigned
 		return s
 	case ssh.AlgorithmSigner:
 		s := NewSSHSignersAlgorithmSignerLogger(v, logger)
-		s.key = key
+		s.onSigned = onSigned
 		return s
 	}
 	s := NewSSHSignersLogger(signer, logger)
-	s.key = key
+	s.onSigned = onSigned
 	return s
 }
 
@@ -796,30 +784,19 @@ type sshClient interface {
 
 func (m *Streamer) openConnect(ctx context.Context) (sshClient, error) {
 	defer m.closeAgentConnections()
-	observer, _ := m.credentials.(AuthObserver)
-	var observation *authObservation
-	if observer != nil {
-		observation = new(authObservation)
-	}
-	conf, err := m.getConfig(ctx, observation)
+	conf, err := m.getConfig(ctx, m.authObserver)
 	if err != nil {
 		return nil, err
 	}
-	var conn sshClient
 	if m.tunnel != nil {
-		conn, err = m.dialTunnel(ctx, conf)
-	} else if len(m.controlFile) > 0 {
+		return m.dialTunnel(ctx, conf)
+	}
+	if len(m.controlFile) > 0 {
 		m.logger.Debug("dial control master", zap.String("controlFile", m.controlFile))
 		// TODO: add support additionalEndpoints
-		conn, err = OpenControl(m.controlFile)
-	} else {
-		conn, err = DialCtx(ctx, m.host, m.port, m.addresses, conf, m.logger)
+		return OpenControl(m.controlFile)
 	}
-
-	if err == nil && observation != nil && observation.method != "" && !observation.ambiguous {
-		observer.SSHAuthUsed(observation.method, observation.index)
-	}
-	return conn, err
+	return dialCtx(ctx, m.host, m.port, m.addresses, conf, m.logger, m.authObserver)
 }
 
 func (m *Streamer) dialTunnel(ctx context.Context, conf *ssh.ClientConfig) (*ssh.Client, error) {
@@ -854,11 +831,7 @@ func (m *Streamer) dialTunnel(ctx context.Context, conf *ssh.ClientConfig) (*ssh
 		return nil, fmt.Errorf("failed to open tunnel for any of given hosts: %v, last error: %w", endpoints, err)
 	}
 	m.logger.Debug("dial tunnel", zap.String("address", connectedEndpoint))
-	res, err := DialConnCtx(ctx, tunConn, connectedEndpoint, conf)
-	if err != nil {
-		return nil, fmt.Errorf("failed to connect to host %s: %w", connectedEndpoint, err)
-	}
-	return res, nil
+	return handshake(ctx, tunConn, connectedEndpoint, conf, m.authObserver)
 }
 
 func (m *Streamer) onSessionOpen(sess *ssh.Session) error {
@@ -1071,7 +1044,7 @@ func (m *Streamer) startSession() error {
 	return nil
 }
 
-func (m *Streamer) passwordKICallbackWrapper(passwords []credentials.Secret, observation *authObservation) ssh.KeyboardInteractiveChallenge {
+func (m *Streamer) passwordKICallbackWrapper(passwords []credentials.Secret, observer AuthObserver) ssh.KeyboardInteractiveChallenge {
 	passwordIndex := 0
 	return func(name, instruction string, questions []string, echos []bool) ([]string, error) {
 		m.logger.Debug("passwordCallback", zap.String("name", name), zap.String("instruction", instruction), zap.Strings("questions", questions))
@@ -1083,21 +1056,25 @@ func (m *Streamer) passwordKICallbackWrapper(passwords []credentials.Secret, obs
 		if passwordIndex >= len(passwords) { // prevent endless loop
 			return nil, gerror.NewAuthException("password auth error")
 		}
-		observation.recordPassword("keyboard-interactive", passwordIndex, len(passwords))
+		if observer != nil {
+			observer.PasswordOffered("keyboard-interactive", passwordIndex)
+		}
 		password := passwords[passwordIndex]
 		passwordIndex++
 		return []string{password.Value()}, nil
 	}
 }
 
-func (m *Streamer) passwordCallbackWrapper(passwords []credentials.Secret, observation *authObservation) func() (secret string, err error) {
+func (m *Streamer) passwordCallbackWrapper(passwords []credentials.Secret, observer AuthObserver) func() (secret string, err error) {
 	passwordIndex := 0
 	return func() (secret string, err error) {
 		m.logger.Debug("passwordCallback", zap.Int("passwordIndex", passwordIndex))
 		if passwordIndex >= len(passwords) { // prevent endless loop
 			return "", gerror.NewAuthException("password auth error")
 		}
-		observation.recordPassword("password", passwordIndex, len(passwords))
+		if observer != nil {
+			observer.PasswordOffered("password", passwordIndex)
+		}
 		password := passwords[passwordIndex]
 		passwordIndex++
 		return password.Value(), nil
@@ -1327,6 +1304,10 @@ func (m *Streamer) uploadSftp(filePaths map[string]streamer.File, useSudo bool) 
 
 // DialCtx ssh.Dial version with context arg
 func DialCtx(ctx context.Context, host string, port int, addresses []net.IP, config *ssh.ClientConfig, logger *zap.Logger) (*ssh.Client, error) {
+	return dialCtx(ctx, host, port, addresses, config, logger, nil)
+}
+
+func dialCtx(ctx context.Context, host string, port int, addresses []net.IP, config *ssh.ClientConfig, logger *zap.Logger, observer AuthObserver) (*ssh.Client, error) {
 	var err error
 	var conn net.Conn
 	var connectedEndpoint string
@@ -1353,11 +1334,18 @@ func DialCtx(ctx context.Context, host string, port int, addresses []net.IP, con
 		return nil, fmt.Errorf("failed to dial any of given endpoints: %v, last error: %w", endpoints, err)
 	}
 	logger.Debug("tcp ssh", zap.String("address", connectedEndpoint))
-	res, err := DialConnCtx(ctx, conn, connectedEndpoint, config)
+	return handshake(ctx, conn, connectedEndpoint, config, observer)
+}
+
+func handshake(ctx context.Context, conn net.Conn, addr string, config *ssh.ClientConfig, observer AuthObserver) (*ssh.Client, error) {
+	client, err := DialConnCtx(ctx, conn, addr, config)
 	if err != nil {
-		return nil, fmt.Errorf("failed to connect to host %s: %w", connectedEndpoint, err)
+		err = fmt.Errorf("failed to connect to host %s: %w", addr, err)
 	}
-	return res, err
+	if observer != nil {
+		observer.AuthFinished(err)
+	}
+	return client, err
 }
 
 func DialConnCtx(ctx context.Context, conn net.Conn, addr string, config *ssh.ClientConfig) (*ssh.Client, error) {
@@ -1381,15 +1369,15 @@ func DialConnCtx(ctx context.Context, conn net.Conn, addr string, config *ssh.Cl
 
 // SSHSignersLogger wraps ssh.Signer interface in order to log actions related to keys
 type SSHSignersLogger struct {
-	s   ssh.Signer
-	log *zap.Logger
-	key keyObservation
+	s        ssh.Signer
+	log      *zap.Logger
+	onSigned signCallback
 }
 
 type SSHSignersLoggerAlgorithmSigner struct {
-	s   ssh.AlgorithmSigner
-	log *zap.Logger
-	key keyObservation
+	s        ssh.AlgorithmSigner
+	log      *zap.Logger
+	onSigned signCallback
 }
 
 func (m SSHSignersLogger) PublicKey() ssh.PublicKey {
@@ -1400,7 +1388,7 @@ func (m SSHSignersLogger) PublicKey() ssh.PublicKey {
 
 func (m SSHSignersLogger) Sign(rand io.Reader, data []byte) (*ssh.Signature, error) {
 	m.log.Debug("sign", zap.Any("pubkey", m.s.PublicKey()))
-	return m.key.signed(m.s.Sign(rand, data))
+	return m.onSigned.result(m.s.Sign(rand, data))
 }
 
 func NewSSHSignersLogger(s ssh.Signer, logger *zap.Logger) *SSHSignersLogger {
@@ -1414,12 +1402,12 @@ func (m SSHSignersLoggerAlgorithmSigner) PublicKey() ssh.PublicKey {
 
 func (m SSHSignersLoggerAlgorithmSigner) Sign(rand io.Reader, data []byte) (*ssh.Signature, error) {
 	m.log.Debug("sign", zap.Any("pubkey", m.s.PublicKey()))
-	return m.key.signed(m.s.Sign(rand, data))
+	return m.onSigned.result(m.s.Sign(rand, data))
 }
 
 func (m SSHSignersLoggerAlgorithmSigner) SignWithAlgorithm(rand io.Reader, data []byte, algorithm string) (*ssh.Signature, error) {
 	m.log.Debug("sign", zap.Any("pubkey", m.s.PublicKey()))
-	return m.key.signed(m.s.SignWithAlgorithm(rand, data, algorithm))
+	return m.onSigned.result(m.s.SignWithAlgorithm(rand, data, algorithm))
 }
 
 func NewSSHSignersAlgorithmSignerLogger(s ssh.AlgorithmSigner, logger *zap.Logger) *SSHSignersLoggerAlgorithmSigner {
@@ -1430,9 +1418,9 @@ func NewSSHSignersAlgorithmSignerLogger(s ssh.AlgorithmSigner, logger *zap.Logge
 }
 
 type SSHMultiSignersLoggerAlgorithmSigner struct {
-	s   ssh.MultiAlgorithmSigner
-	log *zap.Logger
-	key keyObservation
+	s        ssh.MultiAlgorithmSigner
+	log      *zap.Logger
+	onSigned signCallback
 }
 
 func (m SSHMultiSignersLoggerAlgorithmSigner) PublicKey() ssh.PublicKey {
@@ -1442,12 +1430,12 @@ func (m SSHMultiSignersLoggerAlgorithmSigner) PublicKey() ssh.PublicKey {
 
 func (m SSHMultiSignersLoggerAlgorithmSigner) Sign(rand io.Reader, data []byte) (*ssh.Signature, error) {
 	m.log.Debug("sign", zap.Any("pubkey", m.s.PublicKey()))
-	return m.key.signed(m.s.Sign(rand, data))
+	return m.onSigned.result(m.s.Sign(rand, data))
 }
 
 func (m SSHMultiSignersLoggerAlgorithmSigner) SignWithAlgorithm(rand io.Reader, data []byte, algorithm string) (*ssh.Signature, error) {
 	m.log.Debug("sign", zap.Any("pubkey", m.s.PublicKey()))
-	return m.key.signed(m.s.SignWithAlgorithm(rand, data, algorithm))
+	return m.onSigned.result(m.s.SignWithAlgorithm(rand, data, algorithm))
 }
 
 func (m *SSHMultiSignersLoggerAlgorithmSigner) Algorithms() []string {

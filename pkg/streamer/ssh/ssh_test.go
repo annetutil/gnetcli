@@ -38,8 +38,8 @@ func TestSSHAgentConnectionClosedAfterInit(t *testing.T) {
 			socket, connections, keyring, signer := newTestAgent(t)
 			serveTestAgent(t, socket, connections, keyring)
 			port := newTestSSHServer(t, signer, acceptKey)
-			creds := &observedCredentials{Credentials: testAgentCredentials(socket)}
-			s := NewStreamer("127.0.0.1", creds, WithPort(port))
+			observer := &authRecorder{}
+			s := NewStreamer("127.0.0.1", testAgentCredentials(socket), WithPort(port), WithAuthAttemptObserver(observer))
 			t.Cleanup(s.Close)
 
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -47,10 +47,11 @@ func TestSSHAgentConnectionClosedAfterInit(t *testing.T) {
 			err := s.Init(ctx)
 			if acceptKey {
 				require.NoError(t, err)
-				require.Empty(t, creds.events, "agent keys have no index in GetPrivateKeys")
 			} else {
 				require.Error(t, err)
 			}
+			// Agent keys have no index in GetPrivateKeys.
+			observer.check(t, err)
 			assertAgentConnectionClosed(t, connections)
 			runtime.KeepAlive(s)
 		})
@@ -250,16 +251,42 @@ type authEvent struct {
 	index  int
 }
 
-type observedCredentials struct {
-	credentials.Credentials
+type authRecorder struct {
 	events []authEvent
+	result error
 }
 
-func (c *observedCredentials) SSHAuthUsed(method string, index int) {
-	c.events = append(c.events, authEvent{method: method, index: index})
+func (r *authRecorder) PasswordOffered(method string, index int) {
+	r.events = append(r.events, authEvent{method, index})
 }
 
-func TestSSHAuthObservation(t *testing.T) {
+func (r *authRecorder) KeySigned(index int) {
+	r.events = append(r.events, authEvent{"publickey", index})
+}
+
+func (r *authRecorder) AuthFinished(err error) {
+	r.events = append(r.events, authEvent{method: "finished"})
+	r.result = err
+}
+
+func (r *authRecorder) check(t *testing.T, result error, attempts ...authEvent) {
+	t.Helper()
+	require.Equal(t, append(attempts, authEvent{method: "finished"}), r.events)
+	require.ErrorIs(t, r.result, result)
+}
+
+func TestSSHAuthAttemptObserverCanceledBeforeHandshake(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	observer := &authRecorder{}
+	creds := credentials.NewSimpleCredentials(credentials.WithUsername("test"), credentials.WithPassword("first"))
+	s := NewStreamer("127.0.0.1", creds, WithAuthAttemptObserver(observer))
+	t.Cleanup(s.Close)
+	require.ErrorIs(t, s.Init(ctx), context.Canceled)
+	require.Empty(t, observer.events)
+}
+
+func TestSSHAuthAttemptObserver(t *testing.T) {
 	_, first, err := ed25519.GenerateKey(rand.Reader)
 	require.NoError(t, err)
 	_, second, err := ed25519.GenerateKey(rand.Reader)
@@ -304,15 +331,7 @@ func TestSSHAuthObservation(t *testing.T) {
 			return nil, rejected
 		}
 	}
-	acceptKey := func(gossh.ConnMetadata, gossh.PublicKey) (*gossh.Permissions, error) {
-		return nil, nil
-	}
 	acceptFallback := allowKey(signer.PublicKey())
-	afterPassword := func(next gossh.ServerAuthCallbacks) gossh.ServerConfig {
-		return gossh.ServerConfig{PasswordCallback: func(gossh.ConnMetadata, []byte) (*gossh.Permissions, error) {
-			return nil, &gossh.PartialSuccessError{Next: next}
-		}}
-	}
 	afterKey := func(next gossh.ServerAuthCallbacks) gossh.ServerConfig {
 		return gossh.ServerConfig{PublicKeyCallback: func(gossh.ConnMetadata, gossh.PublicKey) (*gossh.Permissions, error) {
 			return nil, &gossh.PartialSuccessError{Next: next}
@@ -330,63 +349,50 @@ func TestSSHAuthObservation(t *testing.T) {
 			name:   "password fallback after rejected keys",
 			server: gossh.ServerConfig{PublicKeyCallback: allowKey(nil), PasswordCallback: password("second")},
 			creds:  client(keys, "first", "second"),
-			want:   []authEvent{{"password", 1}},
+			want:   []authEvent{{"password", 0}, {"password", 1}},
 		},
 		{
 			name:   "interactive fallback",
 			server: gossh.ServerConfig{KeyboardInteractiveCallback: interactive("second")},
 			creds:  client(nil, "first", "second"),
-			want:   []authEvent{{"keyboard-interactive", 1}},
+			want:   []authEvent{{"keyboard-interactive", 0}, {"keyboard-interactive", 1}},
 		},
 		{
-			name:   "switch to primary",
+			name:   "password indices restart when switching methods",
 			server: gossh.ServerConfig{KeyboardInteractiveCallback: interactive("reject"), PasswordCallback: password("first")},
 			creds:  client(nil, "first", "second"),
-			want:   []authEvent{{"password", 0}},
+			want:   []authEvent{{"keyboard-interactive", 0}, {"keyboard-interactive", 1}, {"password", 0}},
 		},
 		{
 			name:   "all passwords rejected",
 			server: gossh.ServerConfig{PasswordCallback: password("reject")},
 			creds:  client(nil, "first", "second"),
+			want:   []authEvent{{"password", 0}, {"password", 1}},
 			fail:   true,
 		},
 		{
-			name:   "key preferred over password",
-			server: gossh.ServerConfig{PublicKeyCallback: acceptKey, PasswordCallback: password("first")},
-			creds:  client(keys, "first"),
-			want:   []authEvent{{"publickey", 0}},
-		},
-		{
 			name:   "key fallback preserves index after skipped and rejected keys",
-			server: gossh.ServerConfig{PublicKeyCallback: acceptFallback},
-			creds:  client([][]byte{pem.EncodeToMemory(locked), primary, fallback}),
+			server: gossh.ServerConfig{PublicKeyCallback: acceptFallback, PasswordCallback: password("first")},
+			creds:  client([][]byte{pem.EncodeToMemory(locked), primary, fallback}, "first"),
 			want:   []authEvent{{"publickey", 2}},
-		},
-		{
-			name:   "interactive after password",
-			server: afterPassword(gossh.ServerAuthCallbacks{KeyboardInteractiveCallback: interactive("first")}),
-			creds:  client(nil, "first", "second"),
-		},
-		{
-			name:   "key after password",
-			server: afterPassword(gossh.ServerAuthCallbacks{PublicKeyCallback: acceptKey}),
-			creds:  client(keys, "first"),
 		},
 		{
 			name:   "password after key",
 			server: afterKey(gossh.ServerAuthCallbacks{PasswordCallback: password("first")}),
 			creds:  client(keys, "first"),
+			want:   []authEvent{{"publickey", 0}, {"password", 0}},
 		},
 		{
 			name:   "second key required as an additional factor",
 			server: afterKey(gossh.ServerAuthCallbacks{PublicKeyCallback: acceptFallback}),
 			creds:  client(keys),
+			want:   []authEvent{{"publickey", 0}, {"publickey", 1}},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			port := serveTestSSH(t, signer, &tc.server)
-			creds := &observedCredentials{Credentials: tc.creds}
-			s := NewStreamer("127.0.0.1", creds, WithPort(port))
+			observer := &authRecorder{}
+			s := NewStreamer("127.0.0.1", tc.creds, WithPort(port), WithAuthAttemptObserver(observer))
 			t.Cleanup(s.Close)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
@@ -396,7 +402,7 @@ func TestSSHAuthObservation(t *testing.T) {
 			} else {
 				require.NoError(t, err)
 			}
-			require.Equal(t, tc.want, creds.events)
+			observer.check(t, err, tc.want...)
 		})
 	}
 }
