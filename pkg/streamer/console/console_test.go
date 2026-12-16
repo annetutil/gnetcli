@@ -92,7 +92,7 @@ func TestInitSpy(t *testing.T) {
 			dialog := []mock.Action{
 				mock.Send("ok\r\n"), mock.Expect("login anonymous\r\n"), mock.Send("ok\r\n"),
 				mock.Expect("call ttyS1\r\n"), mock.Send(initial),
-				mock.Expect("\x05cs"), mock.Send(response),
+				mock.Expect("\x05cS"), mock.Send(response),
 				mock.Expect("\x05c="), mock.Send(ansUp),
 				mock.Expect("\x05c;"), mock.Send(ansConnected),
 				mock.Send("boot output"),
@@ -134,19 +134,19 @@ func TestSetSpy(t *testing.T) {
 			dialog := []mock.Action{
 				mock.Send(ok), mock.Expect("login anonymous\r\n"), mock.Send(ok),
 				mock.Expect("call ttyS1\r\n"), mock.Send(ansSpy),
-				mock.Expect("\x05cs"), mock.Send(ansOk),
+				mock.Expect("\x05cS"), mock.Send(ansOk),
 				mock.Expect("\x05c="), mock.Send(ansUp),
 				mock.Expect("\x05c;"), mock.Send(ansConnected),
 			}
 			if refusal != "" {
 				dialog = append(dialog, mock.Expect("\x05ca"), mock.Send("boot\r\n"+refusal),
-					mock.Expect("\x05cs"), mock.Send(ansOk))
+					mock.Expect("\x05cS"), mock.Send(ansOk))
 			}
 			dialog = append(dialog,
 				mock.Expect("\x05ca"), mock.Send("prompt>"+ansAttached+"after"),
 				mock.Expect("\x05ca"), mock.Send("[ok (nologging)]\r\n"),
 				mock.Expect("show clock\r"), mock.Send("clock\r\n"),
-				mock.Expect("\x05cs"), mock.Send("[spying]\r\n"),
+				mock.Expect("\x05cS"), mock.Send("[spying]\r\n"),
 			)
 			done := make(chan error, 1)
 			go func() {
