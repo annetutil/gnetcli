@@ -40,6 +40,7 @@ const (
 	cmdSu                = "su"
 	cmdSd                = "sd"
 	cmdAttache           = "a"
+	cmdSpy               = "S" // Office conserver reserves lowercase s for serial settings.
 	cmdExit              = "exit"
 	cmdLogin             = "login "
 	cmdCall              = "call "
@@ -424,7 +425,7 @@ func (m *Streamer) connectConsolePort(ctx context.Context, spy bool) (err error)
 	case spy && (string(res) == ansSpy || string(res) == ansAttached || string(res) == ansReadOnly || string(res) == "[console is read-only]"+newLine):
 		// Clear conserver's want-write flag even when the port already has an
 		// owner, so this client cannot acquire it when that owner disconnects.
-		res, err = m.ConsoleCmd(ctx, cmdStart+"s", false)
+		res, err = m.ConsoleCmd(ctx, cmdStart+cmdSpy, false)
 		if err != nil {
 			return err
 		}
@@ -935,7 +936,7 @@ func (m *Streamer) SetSpy(ctx context.Context, spy bool) error {
 	defer func() { m.conMsgChecker = previous }()
 	previousTimeout := m.SetReadTimeout(m.setupReadTimeout)
 	defer m.SetReadTimeout(previousTimeout)
-	command := cmdStart + "s"
+	command := cmdStart + cmdSpy
 	if !spy {
 		command = cmdStart + cmdAttache
 	}
