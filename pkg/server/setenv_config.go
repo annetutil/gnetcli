@@ -24,15 +24,24 @@ func sshConfigHome() string {
 	return os.Getenv("HOME")
 }
 
-func setEnvDirective(node *ssh_config.KV) string {
-	// String preserves the original whitespace and the text which the lexer
-	// incorrectly classified as a comment inside a quoted value.
-	line := strings.TrimLeft(node.String(), " \t")
+func setEnvDirective(node *ssh_config.KV, source string) string {
+	// Take the value from the source line itself: the lexer incorrectly
+	// classifies "#..." inside a value as a comment, and node.String() does not
+	// preserve the original spacing before it in newer ssh_config versions.
+	lines := strings.Split(source, "\n")
+	index := node.Pos().Line - 1
+	if index < 0 || index >= len(lines) {
+		return node.Value
+	}
+	line := strings.TrimLeft(lines[index], " \t")
+	if len(line) < len(node.Key) {
+		return node.Value
+	}
 	value := strings.TrimLeft(line[len(node.Key):], " \t")
 	if strings.HasPrefix(value, "=") {
 		value = strings.TrimLeft(value[1:], " \t")
 	}
-	return value
+	return strings.TrimRight(value, "\r")
 }
 
 func readSetEnvFile(path, host, base string, depth int) ([]string, error) {
@@ -67,9 +76,9 @@ func readSetEnvConfig(source, host, base string, depth int) ([]string, error) {
 				continue
 			}
 			if strings.EqualFold(kv.Key, "SetEnv") {
-				values = append(values, setEnvDirective(kv))
+				values = append(values, setEnvDirective(kv, source))
 			} else if strings.EqualFold(kv.Key, setEnvIncludeKey) {
-				patterns, err := splitSetEnv(setEnvDirective(kv))
+				patterns, err := splitSetEnv(setEnvDirective(kv, source))
 				if err != nil {
 					return nil, fmt.Errorf("include: %w", err)
 				}
