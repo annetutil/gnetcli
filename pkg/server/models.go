@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/annetutil/gnetcli/pkg/cmd"
+	"github.com/annetutil/gnetcli/pkg/device"
 	"github.com/annetutil/gnetcli/pkg/models"
 	pb "github.com/annetutil/gnetcli/pkg/server/proto"
 	"go.uber.org/zap"
@@ -50,7 +51,7 @@ func (s *Server) CollectModel(ctx context.Context, req *pb.CollectModelRequest) 
 	err = dev.Connect(connectCtx)
 	cancel()
 	if err != nil {
-		return nil, modelRPCError(err)
+		return nil, modelRPCError(&device.InitError{Err: err})
 	}
 	result, err := s.modelRunner.Collect(ctx, modelExecutor{Executor: dev, cmdTimeout: s.defaultCmdTimeout, readTimeout: s.defaultReadTimeout}, params.GetDevice(), req.GetModel())
 	if err != nil {

@@ -8,6 +8,7 @@ import (
 
 	"github.com/annetutil/gnetcli/pkg/cmd"
 	"github.com/annetutil/gnetcli/pkg/credentials"
+	"github.com/annetutil/gnetcli/pkg/device"
 	"github.com/annetutil/gnetcli/pkg/device/genericcli"
 	"github.com/annetutil/gnetcli/pkg/expr"
 	"github.com/annetutil/gnetcli/pkg/streamer"
@@ -55,6 +56,40 @@ func contextDevice(t *testing.T, c *contextConnector, opts ...genericcli.Generic
 	require.NoError(t, dev.Connect(t.Context()))
 	t.Cleanup(dev.Close)
 	return &dev
+}
+
+func TestExecuteCtxEOFBeforeAndDuringCommand(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		beforePrompt bool
+		auto         bool
+		wantWrites   []string
+		wantInit     bool
+	}{
+		{name: "login", beforePrompt: true, wantInit: true},
+		{name: "auto command", auto: true, wantWrites: []string{"setup", "\n"}, wantInit: true},
+		{name: "requested command", wantWrites: []string{"logout", "\n"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			eof := streamer.ThrowEOFException(nil)
+			c := &contextConnector{read: func(context.Context, expr.Expr) (streamer.ReadRes, error) {
+				return nil, eof
+			}}
+			if tc.beforePrompt {
+				c.reads = 1 // Skip the connector's initial prompt.
+			}
+			var opts []genericcli.GenericCLIOption
+			if tc.auto {
+				opts = append(opts, genericcli.WithAutoCommands([]cmd.Cmd{cmd.NewCmd("setup")}))
+			}
+			dev := contextDevice(t, c, opts...)
+			_, err := dev.ExecuteCtx(t.Context(), cmd.NewCmd("logout"))
+			var initErr *device.InitError
+			require.Equal(t, tc.wantInit, errors.As(err, &initErr))
+			require.ErrorIs(t, err, eof)
+			require.Equal(t, tc.wantWrites, c.writes)
+		})
+	}
 }
 
 func TestExecuteCtxCancelsCommandAndAutoCommands(t *testing.T) {
@@ -168,6 +203,8 @@ func TestExecuteCtxCancelsInitialWait(t *testing.T) {
 	go func() { _, err := dev.ExecuteCtx(ctx, cmd.NewCmd("must not execute")); done <- err }()
 	select {
 	case err := <-done:
+		var initErr *device.InitError
+		require.ErrorAs(t, err, &initErr)
 		require.ErrorIs(t, err, context.Canceled)
 	case <-time.After(time.Second):
 		t.Fatal("initial wait ignored cancellation")

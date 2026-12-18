@@ -20,6 +20,7 @@ import (
 	"github.com/annetutil/gnetcli/pkg/streamer"
 	gateway "github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -130,6 +131,37 @@ func TestCollectModelErrors(t *testing.T) {
 			require.Equal(t, tc.code, status.Code(err), err)
 			require.Nil(t, result)
 			require.Equal(t, dev.connectCalls, dev.closeCalls)
+		})
+	}
+}
+
+func TestCollectModelEOF(t *testing.T) {
+	eof := streamer.ThrowEOFException(nil)
+	for _, tc := range []struct {
+		name       string
+		connectErr error
+		execErr    error
+		wantReason ExecErrorType
+	}{
+		{name: "connect", connectErr: eof, wantReason: ErrorTypeUnknown},
+		{name: "login", execErr: &device.InitError{Err: eof}, wantReason: ErrorTypeUnknown},
+		{name: "command", execErr: eof, wantReason: ErrorTypeEOF},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dev := &modelTestDevice{
+				fileTransferTestDevice: fileTransferTestDevice{connectErr: tc.connectErr},
+				execute:                func(context.Context, cmd.Cmd) (cmd.CmdRes, error) { return nil, tc.execErr },
+			}
+			srv := modelServer(t, `def collect(d): return {"value": d.execute("show")}`, dev)
+			_, err := srv.CollectModel(t.Context(), modelRequest())
+			st := status.Convert(err)
+			require.Equal(t, codes.Internal, st.Code())
+			details := st.Details()
+			require.Len(t, details, 1)
+			info, ok := details[0].(*errdetails.ErrorInfo)
+			require.True(t, ok)
+			require.Equal(t, string(tc.wantReason), info.Reason)
+			require.Equal(t, st.Message(), info.Metadata["err"])
 		})
 	}
 }

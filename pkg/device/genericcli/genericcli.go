@@ -411,7 +411,7 @@ func (m *GenericDevice) ExecuteCtx(ctx context.Context, command cmd.Cmd) (cmd.Cm
 		err := m.connectCLI(connectCtx)
 		cancel()
 		if err != nil {
-			return nil, err
+			return nil, &device.InitError{Err: err}
 		}
 	}
 	return GenericExecute(ctx, command, m.connector, m.cli, m.logger)
