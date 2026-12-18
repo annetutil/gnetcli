@@ -63,3 +63,25 @@ func TestSetEnvHash(t *testing.T) {
 		})
 	}
 }
+
+func TestSSHConfigWithMatchDirective(t *testing.T) {
+	app, err := NewAuthAppWithSSHConfig(authAppConfig{SshConfig: true}, zap.NewNop(), `Match host other.example.net
+ Port 2222
+ SetEnv WHO=other
+Match host switch.example.net
+ Port 2200
+ SetEnv WHO=switch
+Match all
+ SetEnv WHO=fallback
+`)
+	require.NoError(t, err)
+	params, err := app.GetHostParams("switch.example.net", nil)
+	require.NoError(t, err)
+	require.Equal(t, 2200, params.port)
+	require.Equal(t, map[string]string{"WHO": "switch"}, params.environment)
+
+	params, err = app.GetHostParams("unknown.example.net", nil)
+	require.NoError(t, err)
+	require.Equal(t, 0, params.port)
+	require.Equal(t, map[string]string{"WHO": "fallback"}, params.environment)
+}
