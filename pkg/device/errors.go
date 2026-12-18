@@ -2,6 +2,15 @@ package device
 
 import "fmt"
 
+// InitError wraps a failure during session setup, before the requested
+// command could run. This includes login and automatic setup commands.
+type InitError struct {
+	Err error
+}
+
+func (e *InitError) Error() string { return e.Err.Error() }
+func (e *InitError) Unwrap() error { return e.Err }
+
 type ExecException struct {
 	Data string
 }
