@@ -67,6 +67,7 @@ type GenericCLI struct {
 	autoCommands     []cmd.Cmd
 	initWait         time.Duration
 	echoExprFormat   func(cmd.Cmd) expr.Expr
+	wrapCommand      func(cmd.Cmd) cmd.Cmd
 	credsInterceptor func(credentials.Credentials) credentials.Credentials
 	writeNewline     []byte
 	forceManualAuth  bool
@@ -152,6 +153,14 @@ func WithSFTPEnabled() GenericCLIOption {
 func WithEchoExprFn(fn func(cmd.Cmd) expr.Expr) GenericCLIOption {
 	return func(h *GenericCLI) {
 		h.echoExprFormat = fn
+	}
+}
+
+// WithCommandWrapper decorates a command before execution reads its settings.
+// Echo matching uses the original command.
+func WithCommandWrapper(wrap func(cmd.Cmd) cmd.Cmd) GenericCLIOption {
+	return func(h *GenericCLI) {
+		h.wrapCommand = wrap
 	}
 }
 
@@ -576,6 +585,11 @@ func genericLogin(ctx context.Context, connector streamer.Connector, cli Generic
 }
 
 func GenericExecute(ctx context.Context, command cmd.Cmd, connector streamer.Connector, cli GenericCLI, logger *zap.Logger) (cmd.CmdRes, error) {
+	originalCommand := command
+	if cli.wrapCommand != nil {
+		command = cli.wrapCommand(command)
+	}
+
 	if cmdTimeout := command.GetCmdTimeout(); cmdTimeout > 0 {
 		newCtx, cancel := context.WithTimeout(ctx, cmdTimeout)
 		ctx = newCtx
@@ -604,9 +618,9 @@ func GenericExecute(ctx context.Context, command cmd.Cmd, connector streamer.Con
 	// read echo
 	var expCmdEcho expr.Expr
 	if cli.echoExprFormat != nil {
-		expCmdEcho = cli.echoExprFormat(command)
+		expCmdEcho = cli.echoExprFormat(originalCommand)
 	} else {
-		expCmdEcho = expr.NewSimpleExpr().FromPattern(fmt.Sprintf("%s%s", regexp.QuoteMeta(string(command.Value())), AnyNLPattern))
+		expCmdEcho = expr.NewSimpleExpr().FromPattern(fmt.Sprintf("%s%s", regexp.QuoteMeta(string(originalCommand.Value())), AnyNLPattern))
 	}
 
 	var buffer bytes.Buffer
