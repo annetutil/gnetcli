@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"go.uber.org/zap"
-	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
@@ -30,6 +29,7 @@ import (
 	"github.com/annetutil/gnetcli/pkg/device/genericcli"
 	"github.com/annetutil/gnetcli/pkg/expr"
 	"github.com/annetutil/gnetcli/pkg/models"
+	"github.com/annetutil/gnetcli/pkg/server/execstatus"
 	pb "github.com/annetutil/gnetcli/pkg/server/proto"
 	"github.com/annetutil/gnetcli/pkg/streamer"
 	"github.com/annetutil/gnetcli/pkg/streamer/ssh"
@@ -45,11 +45,12 @@ var errWrongReadTimeout = errors.New("wrong read timeout")
 var errWrongCmdTimeout = errors.New("wrong cmd timeout")
 var errDevDuplicate = errors.New("duplicated device type")
 
-type ExecErrorType string
+// ExecErrorType is kept for compatibility with callers of the server package.
+type ExecErrorType = execstatus.Reason
 
 const (
-	ErrorTypeEOF     ExecErrorType = "error_eof"
-	ErrorTypeUnknown ExecErrorType = "error_unknown"
+	ErrorTypeEOF     = execstatus.EOF
+	ErrorTypeUnknown = execstatus.Unknown
 )
 
 type Server struct {
@@ -78,19 +79,10 @@ type hostParams struct {
 }
 
 func makeGRPCDeviceExecError(err error) error {
-	reason := ErrorTypeUnknown
-	if errors.Is(err, &streamer.EOFException{}) {
-		reason = ErrorTypeEOF
+	if st, ok := execstatus.FromExecute(err); ok {
+		return st.Err()
 	}
-	msg := err.Error()
-	st := status.New(codes.Internal, msg)
-	rv, _ := st.WithDetails(
-		&errdetails.ErrorInfo{
-			Reason:   string(reason),
-			Metadata: map[string]string{"err": err.Error()},
-		},
-	)
-	return rv.Err()
+	return execstatus.Unknown.Status(err.Error()).Err()
 }
 
 func NewHostParams(creds credentials.Credentials, device string, ip netip.Addr, port int, proxyJump, controlPath, host string, streamerType pb.StreamerType) hostParams {
